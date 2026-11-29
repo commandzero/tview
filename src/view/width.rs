@@ -126,61 +126,74 @@ impl TableView {
     }
 
     pub fn effective_column_widths(&self) -> Vec<usize> {
-        let mut source_widths = if self.column_widths.len() == self.source_column_count() {
-            self.column_widths.clone()
-        } else if self.sampled_column_widths.len() == self.source_column_count() {
-            self.sampled_column_widths.clone()
-        } else {
-            self.computed_column_widths(self.column_width_mode)
-        };
-        if self.column_widths.len() != self.source_column_count()
-            && !matches!(self.column_width_mode, ColumnWidthMode::Fixed(_))
-        {
-            self.cap_automatic_widths(&mut source_widths);
+        if self.column_widths.len() == self.source_column_count() {
+            return self.visible_column_widths(&[]);
         }
-        self.visible_source_columns()
-            .into_iter()
-            .map(|source_column| source_widths.get(source_column).copied().unwrap_or(1))
-            .collect()
+        self.visible_column_widths(&self.automatic_source_widths())
     }
 
     pub fn effective_column_widths_cached(&mut self) -> Vec<usize> {
-        if self.column_widths.len() == self.source_column_count() {
-            let source_widths = &self.column_widths;
-            return self
-                .visible_source_columns_iter()
-                .map(|source_column| source_widths.get(source_column).copied().unwrap_or(1))
-                .collect();
-        }
-        if matches!(self.column_width_mode, ColumnWidthMode::Fixed(_)) {
+        let count = self.source_column_count();
+        if self.column_widths.len() == count
+            || matches!(self.column_width_mode, ColumnWidthMode::Fixed(_))
+        {
             return self.effective_column_widths();
         }
-        if self.sampled_column_widths.len() != self.source_column_count() {
-            let observed = self.computed_column_widths(self.column_width_mode);
-            self.sampled_column_widths
-                .truncate(self.source_column_count());
-            let sampled_len = self.sampled_column_widths.len();
-            self.sampled_column_widths
-                .extend(observed.into_iter().skip(sampled_len));
+        if self.sampled_column_widths.len() != count {
+            self.sampled_column_widths = self.sample_widths_through_schema();
         }
-        if self.computed_column_widths_cache.len() != self.source_column_count() {
+        if self.computed_column_widths_cache.len() != count {
             self.computed_column_widths_cache = self.sampled_column_widths.clone();
             let cap = self.automatic_column_width_cap();
             for width in &mut self.computed_column_widths_cache {
                 *width = (*width).min(cap);
             }
         }
-        let source_widths = &self.computed_column_widths_cache;
+        self.visible_column_widths(&self.computed_column_widths_cache)
+    }
+
+    fn visible_column_widths(&self, automatic: &[usize]) -> Vec<usize> {
         self.visible_source_columns_iter()
-            .map(|source_column| source_widths.get(source_column).copied().unwrap_or(1))
+            .map(|column| {
+                self.column_widths
+                    .get(column)
+                    .or_else(|| automatic.get(column))
+                    .copied()
+                    .unwrap_or(1)
+            })
             .collect()
     }
 
     pub(super) fn ensure_custom_column_widths(&mut self) {
         if self.column_widths.len() != self.source_column_count() {
-            self.column_widths = self.effective_column_widths();
+            let mut widths = self.automatic_source_widths();
+            for (width, custom) in widths.iter_mut().zip(&self.column_widths) {
+                *width = *custom;
+            }
+            self.column_widths = widths;
         }
         self.computed_column_widths_cache.clear();
+    }
+
+    fn automatic_source_widths(&self) -> Vec<usize> {
+        if let ColumnWidthMode::Fixed(width) = self.column_width_mode {
+            return vec![width as usize; self.source_column_count()];
+        }
+        let mut widths = self.sample_widths_through_schema();
+        self.cap_automatic_widths(&mut widths);
+        widths
+    }
+
+    fn sample_widths_through_schema(&self) -> Vec<usize> {
+        let count = self.source_column_count();
+        let mut widths = self.sampled_column_widths.clone();
+        widths.truncate(count);
+        if widths.len() < count {
+            let observed = self.computed_column_widths(self.column_width_mode);
+            widths.extend(observed.into_iter().skip(widths.len()));
+            widths.resize(count, 1);
+        }
+        widths
     }
 
     fn automatic_column_width_cap(&self) -> usize {

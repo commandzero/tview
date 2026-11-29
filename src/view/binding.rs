@@ -13,13 +13,7 @@ impl TableView {
         self.apply_saved_labels(resolved);
         self.saved_column_widths
             .resize(self.source_column_count(), None);
-        self.ensure_custom_column_widths();
-        let widths = SavedColumnWidths {
-            header: self.computed_header_widths(),
-            content: self.computed_content_widths(),
-            mode: self.computed_column_widths(ColumnWidthMode::Mode),
-            max: self.computed_column_widths(ColumnWidthMode::Max),
-        };
+        self.apply_saved_widths(resolved);
         let locale = LocaleMetadata::from_posix(locale);
 
         for resolved_column in resolved {
@@ -29,7 +23,6 @@ impl TableView {
                 *slot = column_view.nulls;
             }
             self.apply_saved_display(source_column, column_view, locale);
-            self.apply_saved_width(source_column, column_view.width, &widths);
             self.apply_saved_layout(source_column, column_view);
         }
         if self.hidden_columns.len() >= self.source_column_count() {
@@ -111,15 +104,33 @@ impl TableView {
         }
     }
 
+    fn apply_saved_widths(&mut self, resolved: &[crate::saved_views::ResolvedColumnView]) {
+        let mut explicit_widths = resolved
+            .iter()
+            .filter_map(|column| Some((column.column_index, column.view.width?)))
+            .peekable();
+        if explicit_widths.peek().is_none() {
+            return;
+        }
+
+        self.ensure_custom_column_widths();
+        let measured = SavedColumnWidths {
+            header: self.computed_header_widths(),
+            content: self.computed_content_widths(),
+            mode: self.computed_column_widths(ColumnWidthMode::Mode),
+            max: self.computed_column_widths(ColumnWidthMode::Max),
+        };
+        for (source_column, width) in explicit_widths {
+            self.apply_saved_width(source_column, width, &measured);
+        }
+    }
+
     fn apply_saved_width(
         &mut self,
         source_column: usize,
-        width: Option<crate::saved_views::ColumnWidth>,
+        width: crate::saved_views::ColumnWidth,
         widths: &SavedColumnWidths,
     ) {
-        let Some(width) = width else {
-            return;
-        };
         if let Some(saved_width) = self.saved_column_widths.get_mut(source_column) {
             *saved_width =
                 (!matches!(width, crate::saved_views::ColumnWidth::Fixed(_))).then_some(width);

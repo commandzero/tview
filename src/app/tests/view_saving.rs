@@ -78,6 +78,19 @@ fn saved_view_comment_merge_keeps_header_and_inline_comments() {
 }
 
 #[test]
+fn saved_view_comment_merge_keeps_hashes_in_scalars() {
+    let existing = "source:\n  query: foo#bar # keep this\n  table: logs#daily\n";
+    let generated = "source:\n  query: \"foo#bar\"\n  table: \"logs#daily\"\n";
+
+    let merged = SavedViewYaml(generated).with_comments_from(SavedViewYaml(existing));
+
+    assert_eq!(
+        merged,
+        "source:\n  query: \"foo#bar\" # keep this\n  table: \"logs#daily\"\n"
+    );
+}
+
+#[test]
 fn saved_view_modal_scrolls_and_reports_save_failure() {
     let dir = tempfile::tempdir().expect("tempdir");
     let target = dir.path().to_path_buf();

@@ -149,7 +149,7 @@ fn split_yaml_inline_comment(line: &str) -> Option<(&str, &str)> {
             (Unquoted, '\'') => Single,
             (Unquoted, '"') => Double,
             (Single, '\'') | (Double, '"') => Unquoted,
-            (Unquoted, '#') => {
+            (Unquoted, '#') if index == 0 || line[..index].ends_with([' ', '\t']) => {
                 let content = line[..index].trim_end();
                 return (!content.is_empty()).then_some((content, &line[index..]));
             }

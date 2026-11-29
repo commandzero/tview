@@ -83,6 +83,50 @@ fn incremental_indexing_keeps_cached_sampled_width_stable() {
 }
 
 #[test]
+fn schema_growth_keeps_custom_widths_and_sizes_new_columns() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("late.json");
+    let json = r#"[{"store":"0"},{"store":"4279369981","late":"nine-wide"}]"#;
+    std::fs::write(&path, json).expect("json");
+    let options = crate::ingest::OpenOptions {
+        format: crate::ingest::InputFormat::Json,
+        lazy_threshold_bytes: 1,
+        schema_scan_bytes: 1,
+        ..crate::ingest::OpenOptions::default()
+    };
+    let opened = crate::ingest::JsonAdapter::json()
+        .open(crate::ingest::source::InputSource::Path(path), &options)
+        .expect("open json")
+        .into_implicit_table()
+        .expect("json table");
+    let mut view = TableView::from_opened_table(opened, Viewport::new(1, 1)).expect("json view");
+
+    assert_eq!(view.effective_column_widths_cached(), [5]);
+    view.set_current_column_width(23);
+    view.goto(1, 0);
+
+    assert_eq!(view.effective_column_widths(), [23, 9]);
+    assert_eq!(view.effective_column_widths_cached(), [23, 9]);
+}
+
+#[cfg(feature = "saved-views")]
+#[test]
+fn saved_columns_without_widths_keep_automatic_sizing() {
+    let mut view = TableView::classify(rows(&[&["Name"], &["value"]]), Viewport::new(1, 1));
+    let parsed = crate::saved_views::parse_saved_view_yaml(
+        "name: labels\nfilenames: ['*']\nsource: {}\nview:\n  columns:\n    Name: {label: 'A label wider than the terminal'}\n",
+    )
+    .expect("saved view");
+
+    view.set_terminal_width(20);
+    view.install_saved_binding(parsed.view.view, true);
+    assert_eq!(view.effective_column_widths_cached(), [16]);
+
+    view.set_terminal_width(30);
+    assert_eq!(view.effective_column_widths_cached(), [24]);
+}
+
+#[test]
 fn automatic_width_is_capped_at_eighty_percent_but_explicit_width_is_not() {
     let mut view = TableView::classify(rows(&[&["12345678901234567890"]]), Viewport::new(1, 1));
     view.set_terminal_width(20);
