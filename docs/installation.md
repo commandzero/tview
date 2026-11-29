@@ -2,7 +2,7 @@
 type: Guide
 title: Installation
 description: Homebrew and Cargo installation, optional features, and local builds.
-generated: { by: openai-codex/gpt-6.1-sol, at: 2026-10-07T04:09:31Z }
+generated: { by: openai-codex/gpt-6.2-sol, at: 2026-11-29T07:50:22Z }
 ---
 
 # Installation
@@ -66,7 +66,8 @@ cargo install tview --no-default-features --features clipboard
 Install with the repository's pinned toolchain and lockfile:
 
 ```sh
-cargo install --path . --locked
+source scripts/tools-versions.sh
+bash scripts/rust-run.sh "$RUST_TOOLCHAIN" cargo install --path . --locked
 ```
 
 See [contributing](contributing.md) for tool setup and preflight checks.

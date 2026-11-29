@@ -40,7 +40,7 @@ jobs:
       - name: Verify crates.io package
         run: |
           source scripts/tools-versions.sh
-          rustup run "$RUST_TOOLCHAIN" cargo publish --locked --dry-run
+          bash scripts/rust-run.sh "$RUST_TOOLCHAIN" cargo publish --locked --dry-run
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-notes
@@ -70,7 +70,7 @@ jobs:
         run: |
           source scripts/tools-versions.sh
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
-          rustup run "$RUST_TOOLCHAIN" cargo test --locked --quiet
+          bash scripts/rust-run.sh "$RUST_TOOLCHAIN" cargo test --locked --quiet
           bash scripts/release-package.sh "$TARGET" dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

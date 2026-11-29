@@ -2,13 +2,13 @@
 type: Guide
 title: Contributor guide
 description: Setup, required checks, and implementation boundaries.
-generated: { by: openai-codex/gpt-6.1-sol, at: 2026-10-07T03:44:02Z }
+generated: { by: openai-codex/gpt-6.2-sol, at: 2026-11-29T08:10:18Z }
 ---
 
 # Contributor guide
 
 CommandZero maintains this independently released Rust rewrite of Tabview.
-Preserve the upstream [MIT license and attribution](../LICENSE.txt). The library
+Preserve the upstream [MIT license and attribution](../LICENCE.md). The library
 organizes the binary's code and makes no separate API stability promise. Keep
 one package unless another consumer or measurements justify a split.
 
@@ -22,8 +22,11 @@ Draft standards do not change product commitments; this guide records adoption.
 ## Compilers and features
 
 Use rustup and the compiler pinned in [rust-toolchain.toml](../rust-toolchain.toml).
-Preflight explicitly selects it even when another Cargo appears first on PATH.
-Build and test with the committed lockfile and `--locked`.
+Preflight puts the selected toolchain's binaries first on PATH, including Cargo,
+rustc, rustfmt, and Clippy. For other Cargo commands, source
+`scripts/tools-versions.sh` and run
+`bash scripts/rust-run.sh "$RUST_TOOLCHAIN" cargo …`. Build and test with the
+committed lockfile and `--locked`.
 
 The minimum supported Rust version is 1.90.0. CI tests it separately. Raising
 it requires a minor release and changelog entry. Before release, check every
@@ -36,35 +39,55 @@ feature alone. No fixed coverage percentage is required.
 
 ## Local preflight and CI
 
-Install the pinned [tool versions](../scripts/tools-versions.sh):
+Install Node.js, npm, Go, rustup, ShellCheck, and ripgrep.
+The [setup script](../scripts/tools-setup.sh) installs the [pinned tools](../scripts/tools-versions.sh).
+Include `~/.cargo/bin` on PATH, where setup can install OKF and Actionlint.
+The all-feature tests need Python 3 and the OpenSSL CLI for a local TLS fixture.
+Native builds need a C toolchain and the system development libraries for the
+enabled features, including OpenSSL headers on Linux for Elasticsearch.
 
 ```bash
-rustup toolchain install 1.97.1 --profile minimal --component rustfmt,clippy
-rustup toolchain install 1.90.0 --profile minimal
-cargo install okf --version 0.2.7 --locked
-npm install --global @fission-ai/openspec@1.11.0
+bash scripts/tools-setup.sh
 bash scripts/preflight.sh
+bash scripts/preflight.sh msrv
 ```
 
-Also install ShellCheck, ripgrep, and Actionlint 1.7.7. Scripts target Bash 3.2.
-CI uses the same preflight entry point and installs Actionlint through Go.
-Pass `docs`, `scripts`, `specs`, `rust`, or `msrv` to run one check group.
-Documentation-only PRs skip compilation; workflow and check-script changes run
-full preflight. CI retains failures, cancels superseded runs, and caches Cargo.
+Scripts target Bash 3.2. Run these groups locally to reproduce the CI jobs.
+Use separate `CARGO_TARGET_DIR` directories if you run feature suites concurrently
+in the same checkout, since integration tests launch the built `tview` binary.
+
+| CI job | Local path |
+| --- | --- |
+| `checks` | Run `bash scripts/preflight.sh` with each of `docs`, `scripts`, and `specs`. For PRs, set `PR_TITLE` and multiline `PR_BODY` to the planned metadata and run `bash scripts/preflight.sh pr origin/main HEAD`. |
+| `rust` | `bash scripts/preflight.sh rust` runs formatting, Clippy, and the locked feature matrix. Ubuntu 24.04 x86-64 on Ironhide matches the hosted platform. |
+| `msrv` | `bash scripts/preflight.sh msrv` runs the locked all-feature and minimal suites with the pinned minimum compiler. |
+| `platform` | Run `bash scripts/preflight.sh platform` on Sideswipe macOS arm64 and in Ubuntu 24.04 arm64 in its ARM VM. A newer macOS host does not verify macOS 15 runner behavior. |
+| `elasticsearch` | Run `bash scripts/preflight.sh elasticsearch` with local Docker, or set `TVIEW_CONTAINER_ENGINE=podman` for local Podman on Ironhide or Sideswipe. See the [disposable fixture](../tests/fixtures/elasticsearch/readme.md). |
+| `Compliance` | Require `checks` to pass and all four code jobs when `bash scripts/preflight.sh scope BASE HEAD` reports `true`. GitHub reports the aggregate under the required `Compliance` context. |
+
+PRs and pushes to `main` with only documentation, OpenSpec files, Dependabot
+configuration, or the PR template run the checks job and skip the code jobs.
+PR title and OpenSpec association validation still runs on every selected PR
+event. Workflow, ruleset, and validator changes run all jobs. Manual runs and
+pushes without a usable base run all jobs as well. CI cancels superseded runs
+and caches Cargo.
 
 Use Conventional Commits for PR titles and squash commits. Prefer squash merge
 and preserve historical commits. The required `Compliance` check covers docs,
-scripts, OpenSpec associations, and applicable code checks. Configure branch
-protection from the versioned ruleset once workflows exist remotely. Require
-passing checks and resolved threads, with no minimum reviewer count.
-Maintainers review compatibility and policy changes.
+scripts, OpenSpec associations, and applicable code checks. The live GitHub
+ruleset is managed separately from [its repository record](../.github/main-ruleset.json).
+Verify after rollout that a metadata-only PR reports `Compliance` with code
+jobs skipped, and that workflow or validator edits report it with all code jobs
+required. Maintainers review compatibility and policy changes.
 
 ## OpenSpec completion
 
-Every PR body declares `OpenSpec changes: none` or a comma-separated list of
-change IDs, including implementation associations without changed spec files.
-The gate also selects changed active and archive paths, including renames and
-deletions. Review the declaration and run:
+Contributors declare `OpenSpec changes: none` or a comma-separated list of
+change IDs in the PR body, including implementation associations without changed
+spec files. Dependabot uses `build(deps):` titles. When GitHub identifies
+Dependabot as the PR author, CI treats an omitted declaration as `none`.
+The gate still selects changed active and archive paths for every PR, including
+renames and deletions. Review the declaration and run:
 
 ```bash
 bash scripts/openspec-gate.sh origin/main HEAD add-elasticsearch-source

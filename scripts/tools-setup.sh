@@ -6,7 +6,7 @@ source scripts/tools-versions.sh
 rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
 rustup toolchain install "$RUST_MSRV" --profile minimal
 if ! okf --version 2>/dev/null | rg -Fq "okf $OKF_VERSION "; then
-  rustup run "$RUST_TOOLCHAIN" cargo install okf --version "$OKF_VERSION" --locked
+  bash scripts/rust-run.sh "$RUST_TOOLCHAIN" cargo install okf --version "$OKF_VERSION" --locked
 fi
 npm install --global --ignore-scripts "@fission-ai/openspec@$OPENSPEC_VERSION"
 actionlint_version() {

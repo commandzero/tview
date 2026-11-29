@@ -92,6 +92,57 @@ expect_gate fail unrelated
 # Historical deltas do not freeze the current requirement text.
 printf '\n#### Scenario: Later behavior\n- **WHEN** extra input arrives\n- **THEN** it is accepted\n' >> "$repo/openspec/specs/example/spec.md"
 commit; expect_gate pass feature
+new_repo pr-contract
+cp "$root/scripts/preflight.sh" "$root/scripts/tools-versions.sh" "$repo/scripts/"
+printf '# Dependency update\n' > "$repo/Cargo.lock"
+commit
+expect_pr() {
+  local expected=$1 author=$2 title=$3 body=$4 actual=pass
+  PR_AUTHOR="$author" PR_TITLE="$title" PR_BODY="$body" \
+    bash "$repo/scripts/preflight.sh" pr "$base" HEAD > "$suite/result" 2>&1 || actual=fail
+  if [ "$actual" != "$expected" ]; then
+    cat "$suite/result" >&2
+    echo "Expected PR contract to $expected for $author: $title" >&2
+    exit 1
+  fi
+}
+title='build(deps): bump serde'
+expect_pr pass 'dependabot[bot]' "$title" 'Bumps serde.'
+expect_pr fail maintainer "$title" 'Bumps serde.'
+expect_pr pass maintainer "$title" 'OpenSpec changes: none'
+expect_pr fail 'dependabot[bot]' 'Bump serde' 'Bumps serde.'
+expect_pr fail 'dependabot[bot]' "$title" 'OpenSpec changes:'
+expect_pr fail 'dependabot[bot]' "$title" 'OpenSpec changes: unrelated'
+printf '\nUpdated active change\n' >> "$repo/openspec/changes/unrelated/proposal.md"
+commit; expect_pr fail 'dependabot[bot]' "$title" 'Bumps serde.'
+new_repo scope
+cp "$root/scripts/preflight.sh" "$root/scripts/tools-versions.sh" "$repo/scripts/"
+mkdir -p "$repo/docs" "$repo/.github/workflows" "$repo/src"
+printf 'fn main() {}\n' > "$repo/src/main.rs"
+commit; base=$(git -C "$repo" rev-parse HEAD)
+printf '# Guide\n' > "$repo/docs/guide.md"
+printf 'version: 2\n' > "$repo/.github/dependabot.yml"
+commit
+expect_scope() {
+  local scope
+  scope=$(bash "$repo/scripts/preflight.sh" scope "$1" HEAD)
+  if [ "$scope" != "$2" ]; then
+    echo "Expected code scope $2, got $scope" >&2
+    exit 1
+  fi
+}
+expect_scope "$base" false
+printf 'name: CI\n' > "$repo/.github/workflows/ci.yml"
+commit; expect_scope "$base" true
+base=$(git -C "$repo" rev-parse HEAD)
+printf '\n# Updated validator\n' >> "$repo/scripts/openspec-gate.sh"
+commit; expect_scope "$base" true
+base=$(git -C "$repo" rev-parse HEAD)
+mv "$repo/src/main.rs" "$repo/docs/source.md"
+commit; expect_scope "$base" true
+if bash "$repo/scripts/preflight.sh" scope missing HEAD > "$suite/result" 2>&1; then
+  echo 'Invalid base accepted by scope check' >&2; exit 1
+fi
 # Release gates reject unpublished history, mismatched tags, and stale lockfiles.
 new_repo release
 cp "$root/scripts/release-check.sh" "$repo/scripts/"
@@ -109,4 +160,4 @@ bash "$repo/scripts/release-check.sh" v0.1.0 > "$suite/result"
 if bash "$repo/scripts/release-check.sh" v0.2.0 > "$suite/result" 2>&1; then echo 'Mismatched tag accepted' >&2; exit 1; fi
 printf '[[package]]\nname = "tview"\nversion = "0.2.0"\n' > "$repo/Cargo.lock"
 if bash "$repo/scripts/release-check.sh" v0.1.0 > "$suite/result" 2>&1; then echo 'Stale lockfile accepted' >&2; exit 1; fi
-echo 'Repository checks: 10 OpenSpec and 5 release cases passed'
+echo 'Repository checks: 10 OpenSpec, 7 PR contract, 5 CI scope, and 5 release cases passed'

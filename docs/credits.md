@@ -2,7 +2,7 @@
 type: Guide
 title: Credits
 description: Tabview origins, contributors, and license.
-generated: { by: codex/gpt-6, at: 2026-09-12T17:14:16Z }
+generated: { by: openai-codex/gpt-6.2-sol, at: 2026-11-29T07:48:22Z }
 ---
 
 # Credits
@@ -20,7 +20,7 @@ Other contributors:
 - Sébastien Celles <s.celles@gmail.com>
 - Yuri D'Elia <wavexx@thregr.org>
 
-The project retains the upstream [MIT license](../LICENSE.txt). Upstream Tabview
+The project retains the upstream [MIT license](../LICENCE.md). Upstream Tabview
 described its future maintenance as sporadic and recommended
 [Visidata](https://github.com/saulpw/visidata) for a fuller spreadsheet
 application.
