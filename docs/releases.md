@@ -23,7 +23,7 @@ compiler and lockfile; smoke-tests packages; and creates a draft from the change
 
 | Target | Native build and test host | Support floor |
 | --- | --- | --- |
-| aarch64-apple-darwin | macOS 14 arm64 | macOS 14 |
+| aarch64-apple-darwin | macOS 15 arm64 | macOS 14 |
 | x86_64-unknown-linux-gnu | Ubuntu 24.04 x86_64 | Ubuntu 24.04, glibc 2.39 |
 | aarch64-unknown-linux-gnu | Ubuntu 24.04 arm64 | Ubuntu 24.04, glibc 2.39 |
 
