@@ -37,9 +37,14 @@ rust_checks() {
 }
 pr_contract() {
   local pattern='^(feat|fix|docs|refactor|perf|test|build|ci|chore|revert)(\([^)]+\))?!?: .+'
-  local ids
+  local declaration ids
   [[ "${PR_TITLE:-}" =~ $pattern ]] || { echo 'Use a Conventional Commit PR title' >&2; return 1; }
-  ids=$(printf '%s\n' "${PR_BODY:-}" | sed -n 's/^OpenSpec changes: *//p' | tr -d '\r')
+  declaration=$(printf '%s\n' "${PR_BODY:-}" | tr -d '\r' | sed -n '/^OpenSpec changes:/p')
+  if [ -z "$declaration" ] && [ "${PR_AUTHOR:-}" = 'dependabot[bot]' ]; then
+    ids=none
+  else
+    ids=$(printf '%s\n' "$declaration" | sed 's/^OpenSpec changes: *//')
+  fi
   test -n "$ids" || { echo 'Declare OpenSpec changes: none or comma-separated IDs' >&2; return 1; }
   bash scripts/openspec-gate.sh "$1" "$2" "$ids"
 }

@@ -2,7 +2,7 @@
 type: Guide
 title: Contributor guide
 description: Setup, required checks, and implementation boundaries.
-generated: { by: openai-codex/gpt-6.2-sol, at: 2026-11-29T07:59:00Z }
+generated: { by: openai-codex/gpt-6.2-sol, at: 2026-11-29T08:10:18Z }
 ---
 
 # Contributor guide
@@ -82,10 +82,12 @@ required. Maintainers review compatibility and policy changes.
 
 ## OpenSpec completion
 
-Every PR body declares `OpenSpec changes: none` or a comma-separated list of
-change IDs, including implementation associations without changed spec files.
-The gate also selects changed active and archive paths, including renames and
-deletions. Review the declaration and run:
+Contributors declare `OpenSpec changes: none` or a comma-separated list of
+change IDs in the PR body, including implementation associations without changed
+spec files. Dependabot uses `build(deps):` titles. When GitHub identifies
+Dependabot as the PR author, CI treats an omitted declaration as `none`.
+The gate still selects changed active and archive paths for every PR, including
+renames and deletions. Review the declaration and run:
 
 ```bash
 bash scripts/openspec-gate.sh origin/main HEAD add-elasticsearch-source

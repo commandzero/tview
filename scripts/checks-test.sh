@@ -92,6 +92,29 @@ expect_gate fail unrelated
 # Historical deltas do not freeze the current requirement text.
 printf '\n#### Scenario: Later behavior\n- **WHEN** extra input arrives\n- **THEN** it is accepted\n' >> "$repo/openspec/specs/example/spec.md"
 commit; expect_gate pass feature
+new_repo pr-contract
+cp "$root/scripts/preflight.sh" "$root/scripts/tools-versions.sh" "$repo/scripts/"
+printf '# Dependency update\n' > "$repo/Cargo.lock"
+commit
+expect_pr() {
+  local expected=$1 author=$2 title=$3 body=$4 actual=pass
+  PR_AUTHOR="$author" PR_TITLE="$title" PR_BODY="$body" \
+    bash "$repo/scripts/preflight.sh" pr "$base" HEAD > "$suite/result" 2>&1 || actual=fail
+  if [ "$actual" != "$expected" ]; then
+    cat "$suite/result" >&2
+    echo "Expected PR contract to $expected for $author: $title" >&2
+    exit 1
+  fi
+}
+title='build(deps): bump serde'
+expect_pr pass 'dependabot[bot]' "$title" 'Bumps serde.'
+expect_pr fail maintainer "$title" 'Bumps serde.'
+expect_pr pass maintainer "$title" 'OpenSpec changes: none'
+expect_pr fail 'dependabot[bot]' 'Bump serde' 'Bumps serde.'
+expect_pr fail 'dependabot[bot]' "$title" 'OpenSpec changes:'
+expect_pr fail 'dependabot[bot]' "$title" 'OpenSpec changes: unrelated'
+printf '\nUpdated active change\n' >> "$repo/openspec/changes/unrelated/proposal.md"
+commit; expect_pr fail 'dependabot[bot]' "$title" 'Bumps serde.'
 new_repo scope
 cp "$root/scripts/preflight.sh" "$root/scripts/tools-versions.sh" "$repo/scripts/"
 mkdir -p "$repo/docs" "$repo/.github/workflows" "$repo/src"
@@ -137,4 +160,4 @@ bash "$repo/scripts/release-check.sh" v0.1.0 > "$suite/result"
 if bash "$repo/scripts/release-check.sh" v0.2.0 > "$suite/result" 2>&1; then echo 'Mismatched tag accepted' >&2; exit 1; fi
 printf '[[package]]\nname = "tview"\nversion = "0.2.0"\n' > "$repo/Cargo.lock"
 if bash "$repo/scripts/release-check.sh" v0.1.0 > "$suite/result" 2>&1; then echo 'Stale lockfile accepted' >&2; exit 1; fi
-echo 'Repository checks: 10 OpenSpec, 5 CI scope, and 5 release cases passed'
+echo 'Repository checks: 10 OpenSpec, 7 PR contract, 5 CI scope, and 5 release cases passed'
