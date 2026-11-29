@@ -10,6 +10,9 @@ case "$target" in
 aarch64-apple-darwin)
     floor='macOS 14'
     export MACOSX_DEPLOYMENT_TARGET=14.0
+    # macOS 27 rejects stripped proc-macro libraries from the pinned compiler.
+    # https://github.com/rust-lang/rust/issues/157750
+    export CARGO_PROFILE_RELEASE_STRIP=${CARGO_PROFILE_RELEASE_STRIP:-none}
     ;;
 x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu) floor='Ubuntu 24.04; glibc 2.39' ;;
 *)
@@ -17,7 +20,7 @@ x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu) floor='Ubuntu 24.04; glibc
     exit 1
     ;;
 esac
-host=$(rustup run "$RUST_TOOLCHAIN" rustc -vV | awk '/^host:/ {print $2}')
+host=$(bash scripts/rust-run.sh "$RUST_TOOLCHAIN" rustc -vV | awk '/^host:/ {print $2}')
 [ "$host" = "$target" ] || {
     echo 'Packaging requires native execution on the target' >&2
     exit 1
@@ -25,8 +28,9 @@ host=$(rustup run "$RUST_TOOLCHAIN" rustc -vV | awk '/^host:/ {print $2}')
 if [ "$#" -ge 3 ]; then
     binary=$3
 else
-    rustup run "$RUST_TOOLCHAIN" cargo build --locked --release --target "$target"
-    binary="target/$target/release/tview"
+    target_dir=${CARGO_TARGET_DIR:-target}
+    bash scripts/rust-run.sh "$RUST_TOOLCHAIN" cargo build --locked --release --target "$target" --target-dir "$target_dir"
+    binary="$target_dir/$target/release/tview"
 fi
 mkdir -p "$destination"
 destination=$(CDPATH='' cd -- "$destination" && pwd)
@@ -39,11 +43,11 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/package" "$work/extracted" "$work/config"
 cp "$binary" "$work/package/tview"
-cp LICENSE.txt "$work/package/"
+cp LICENCE.md "$work/package/LICENSE.txt"
 chmod 755 "$work/package/tview"
 {
     printf 'tag: v%s\ncommit: %s\n' "$version" "$(git rev-parse HEAD)"
-    printf 'compiler: %s\ntarget: %s\n' "$(rustup run "$RUST_TOOLCHAIN" rustc --version)" "$target"
+    printf 'compiler: %s\ntarget: %s\n' "$(bash scripts/rust-run.sh "$RUST_TOOLCHAIN" rustc --version)" "$target"
     printf 'host: %s\nsupport floor: %s\nfeatures: saved-views,sqlite,clipboard\n' "$(uname -srm)" "$floor"
     if [ -n "$(git status --porcelain)" ]; then
         printf 'validation only: uncommitted source; commit identifies the base revision\n'

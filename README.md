@@ -75,5 +75,5 @@ JSON exports contain displayed strings, including saved-view formatting. See the
 - [Contributing](docs/contributing.md) and [release process](docs/releases.md)
 
 The [documentation index](docs/index.md) lists every guide.
-Tview retains Tabview's [MIT license](LICENSE.txt) and
+Tview retains Tabview's [MIT license](LICENCE.md) and
 [contributor credits](docs/credits.md).

@@ -44,11 +44,9 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: |
           code=true
-          if [ "$EVENT" = pull_request ]; then
-            merge_base=$(git merge-base "$BASE" "$HEAD")
-            if ! git diff --name-only "$merge_base" "$HEAD" | rg -qv '^(docs/|openspec/|README.md$|CHANGELOG.md$|AGENTS.md$|CLAUDE.md$)'; then
-              code=false
-            fi
+          if [ "$EVENT" = pull_request ] ||
+             { [ "$EVENT" = push ] && git merge-base --is-ancestor "$BASE" "$HEAD"; }; then
+            code=$(bash scripts/preflight.sh scope "$BASE" "$HEAD")
           fi
           echo "code=$code" >> "$GITHUB_OUTPUT"
       - run: bash scripts/preflight.sh docs
@@ -61,12 +59,7 @@ jobs:
           PR_BODY: ${{ github.event.pull_request.body }}
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
-        run: |
-          pattern='^(feat|fix|docs|refactor|perf|test|build|ci|chore|revert)(\([^)]+\))?!?: .+'
-          [[ "$PR_TITLE" =~ $pattern ]] || { echo 'Use a Conventional Commit PR title'; exit 1; }
-          ids=$(printf '%s\n' "$PR_BODY" | sed -n 's/^OpenSpec changes: *//p' | tr -d '\r')
-          test -n "$ids" || { echo 'Declare OpenSpec changes: none or comma-separated IDs'; exit 1; }
-          bash scripts/openspec-gate.sh "$BASE" "$HEAD" "$ids"
+        run: bash scripts/preflight.sh pr "$BASE" "$HEAD"
 
   rust:
     needs: checks
@@ -130,7 +123,7 @@ jobs:
       - run: |
           source scripts/tools-versions.sh
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
-          rustup run "$RUST_TOOLCHAIN" cargo test --locked --test interactive_output --quiet
+      - run: bash scripts/preflight.sh platform
 
   elasticsearch:
     needs: checks
@@ -150,17 +143,7 @@ jobs:
       - run: |
           source scripts/tools-versions.sh
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
-          docker compose -f tests/fixtures/elasticsearch/docker-compose.yml up -d --wait
-          bash tests/fixtures/elasticsearch/fixture-setup.sh
-          rustup run "$RUST_TOOLCHAIN" cargo test --locked --features elasticsearch --test elasticsearch_live -- --ignored
-        env:
-          TVIEW_ELASTICSEARCH_URL: http://localhost:19200
-      - name: Retain service diagnostics
-        if: failure()
-        run: docker compose -f tests/fixtures/elasticsearch/docker-compose.yml logs
-      - name: Stop fixture
-        if: always()
-        run: docker compose -f tests/fixtures/elasticsearch/docker-compose.yml down -v
+      - run: bash scripts/preflight.sh elasticsearch
 
   compliance:
     name: Compliance
@@ -177,9 +160,13 @@ jobs:
           ELASTICSEARCH: ${{ needs.elasticsearch.result }}
         run: |
           test "$CHECKS" = success
-          if [ "$CODE" = true ]; then
-            test "$RUST" = success
-            test "$MSRV" = success
-            test "$PLATFORM" = success
-            test "$ELASTICSEARCH" = success
-          fi
+          case "$CODE" in
+            true)
+              test "$RUST" = success
+              test "$MSRV" = success
+              test "$PLATFORM" = success
+              test "$ELASTICSEARCH" = success
+              ;;
+            false) ;;
+            *) echo 'Missing or invalid CI scope' >&2; exit 1 ;;
+          esac
