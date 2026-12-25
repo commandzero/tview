@@ -90,22 +90,27 @@ pub struct ResolvedTheme {
 }
 
 impl ResolvedTheme {
+    #[must_use]
     pub fn name(&self) -> &str {
         &self.name
     }
 
+    #[must_use]
     pub fn mode(&self) -> ColorMode {
         self.mode
     }
 
+    #[must_use]
     pub fn resolved_mode(&self) -> TerminalColorMode {
         self.resolved_mode
     }
 
+    #[must_use]
     pub fn style(&self, token: &str) -> Style {
         self.styles.get(token).copied().unwrap_or_default()
     }
 
+    #[must_use]
     pub fn style_or(&self, token: &str, fallback: &str) -> Style {
         self.styles
             .get(token)
@@ -162,6 +167,8 @@ impl ResolvedTheme {
     }
 }
 
+/// # Errors
+/// Returns an error if the configuration or selected theme cannot be loaded.
 pub fn load_active_theme(config_root: Option<&Path>) -> Result<ThemeLoad, ThemeError> {
     let terminal_mode = terminal_color_mode_from_env();
     let Some(root) = config_root.map(Path::to_path_buf).or_else(tview_config_dir) else {
@@ -203,6 +210,7 @@ pub fn load_active_theme(config_root: Option<&Path>) -> Result<ThemeLoad, ThemeE
     )))
 }
 
+#[must_use]
 pub fn terminal_color_mode_from_env() -> TerminalColorMode {
     terminal_color_mode_from_values(
         std::env::var("TERM").ok().as_deref(),
@@ -257,6 +265,8 @@ fn selected_theme_from_config(root: &Path) -> Result<Option<String>, ThemeError>
         .map_err(|message| ThemeError::Invalid(format!("{}: {message}", path.display())))
 }
 
+/// # Errors
+/// Returns an error if the input is invalid configuration YAML.
 pub fn parse_config_theme(input: &str) -> Result<Option<String>, String> {
     let raw: Option<RawTviewConfig> =
         yaml_serde::from_str(input).map_err(|err| format!("invalid config yaml: {err}"))?;
@@ -306,14 +316,10 @@ fn discover_themes_in_root(
         let canonical_name = stem.to_owned();
         if !seen.insert(canonical_name.clone()) {
             let message = if theme_extension(&path) == Some("yaml") {
-                format!(
-                    "duplicate theme '{}': .yml takes precedence over .yaml",
-                    canonical_name
-                )
+                format!("duplicate theme '{canonical_name}': .yml takes precedence over .yaml")
             } else {
                 format!(
-                    "duplicate theme '{}': first discovered file takes precedence",
-                    canonical_name
+                    "duplicate theme '{canonical_name}': first discovered file takes precedence"
                 )
             };
             discovery.warnings.push(ThemeWarning {
@@ -336,7 +342,7 @@ fn discover_themes_in_root(
                         ),
                     });
                 }
-                theme.name = canonical_name.clone();
+                theme.name.clone_from(&canonical_name);
                 discovery.themes.insert(canonical_name, theme);
             }
             Err(message) => {
@@ -370,12 +376,13 @@ fn theme_extension_priority(path: &Path) -> u8 {
     }
 }
 
+#[must_use]
 pub fn default_theme() -> ResolvedTheme {
     default_theme_for_terminal(TerminalColorMode::TrueColor)
 }
 
-pub fn default_theme_for_terminal(terminal_mode: TerminalColorMode) -> ResolvedTheme {
-    let palette = BTreeMap::from([
+fn default_palette() -> BTreeMap<String, ConfiguredColor> {
+    BTreeMap::from([
         (
             "text".to_owned(),
             ConfiguredColor::Rgb {
@@ -428,7 +435,14 @@ pub fn default_theme_for_terminal(terminal_mode: TerminalColorMode) -> ResolvedT
             "white".to_owned(),
             ConfiguredColor::Ansi16(AnsiColor::White),
         ),
-    ]);
+    ])
+}
+
+/// # Panics
+/// Panics if a built-in style refers to a missing default palette entry.
+#[must_use]
+pub fn default_theme_for_terminal(terminal_mode: TerminalColorMode) -> ResolvedTheme {
+    let palette = default_palette();
     let mut theme = ResolvedTheme {
         name: DEFAULT_THEME_NAME.to_owned(),
         mode: ColorMode::Auto,
@@ -516,14 +530,18 @@ pub fn default_theme_for_terminal(terminal_mode: TerminalColorMode) -> ResolvedT
         ),
         ("message.error", StyleSpec::new().fg("white").bg("error")),
     ] {
-        theme.styles.insert(
-            token.to_owned(),
-            resolve_style_spec(&theme, &spec).expect("default theme resolves"),
-        );
+        #[expect(
+            clippy::expect_used,
+            reason = "All built-in style tokens refer to the fixed default palette. No user configuration is involved."
+        )]
+        let style = resolve_style_spec(&theme, &spec).expect("default theme resolves");
+        theme.styles.insert(token.to_owned(), style);
     }
     theme
 }
 
+/// # Errors
+/// Returns an error if the theme is malformed or contains unresolved styles.
 pub fn parse_theme_yaml(
     input: &str,
     terminal_mode: TerminalColorMode,
@@ -582,13 +600,12 @@ pub fn parse_theme_yaml(
 
 fn resolve_terminal_mode(mode: ColorMode, terminal_mode: TerminalColorMode) -> TerminalColorMode {
     match mode {
-        ColorMode::Auto => terminal_mode,
+        ColorMode::Auto | ColorMode::Hex32 => terminal_mode,
         ColorMode::Ansi16 => TerminalColorMode::Ansi16,
         ColorMode::Ansi256 => match terminal_mode {
             TerminalColorMode::Ansi16 => TerminalColorMode::Ansi16,
             TerminalColorMode::Ansi256 | TerminalColorMode::TrueColor => TerminalColorMode::Ansi256,
         },
-        ColorMode::Hex32 => terminal_mode,
     }
 }
 
@@ -644,12 +661,12 @@ fn collect_style_specs(styles: Value) -> Result<BTreeMap<String, StyleSpec>, Str
     if matches!(styles, Value::Null) {
         return Ok(specs);
     }
-    collect_style_specs_at(Vec::new(), styles, &mut specs)?;
+    collect_style_specs_at(&[], styles, &mut specs)?;
     Ok(specs)
 }
 
 fn collect_style_specs_at(
-    path: Vec<String>,
+    path: &[String],
     value: Value,
     specs: &mut BTreeMap<String, StyleSpec>,
 ) -> Result<(), String> {
@@ -665,16 +682,16 @@ fn collect_style_specs_at(
     if is_style_leaf(&mapping) {
         let token = path.join(".");
         validate_style_token(&token)?;
-        specs.insert(token, style_spec_from_mapping(&mapping, &path)?);
+        specs.insert(token, style_spec_from_mapping(&mapping, path)?);
     }
     for (key, child) in mapping {
         let key = yaml_key_string(key)?;
         if is_style_field(&key) {
             continue;
         }
-        let mut child_path = path.clone();
+        let mut child_path = path.to_vec();
         child_path.push(key);
-        collect_style_specs_at(child_path, child, specs)?;
+        collect_style_specs_at(&child_path, child, specs)?;
     }
     Ok(())
 }
@@ -850,11 +867,11 @@ fn parse_hex_color(value: &str) -> Option<ConfiguredColor> {
     if !(hex.len() == 6 || hex.len() == 8) || !hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
         return None;
     }
-    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    let r = u8::from_str_radix(hex.get(0..2)?, 16).ok()?;
+    let g = u8::from_str_radix(hex.get(2..4)?, 16).ok()?;
+    let b = u8::from_str_radix(hex.get(4..6)?, 16).ok()?;
     let a = if hex.len() == 8 {
-        u8::from_str_radix(&hex[6..8], 16).ok()?
+        u8::from_str_radix(hex.get(6..8)?, 16).ok()?
     } else {
         255
     };
@@ -903,11 +920,17 @@ fn interpolate_rgb(left: (u8, u8, u8), right: (u8, u8, u8), ratio: f64) -> (u8, 
     )
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::as_conversions,
+    reason = "The caller clamps the ratio to [0, 1], so the rounded interpolation lies between the two byte channels."
+)]
 fn interpolate_channel(left: u8, right: u8, ratio: f64) -> u8 {
-    (left as f64 + (right as f64 - left as f64) * ratio).round() as u8
+    (f64::from(left) + (f64::from(right) - f64::from(left)) * ratio).round() as u8
 }
 
-const IDENTIFIER_SHADES: usize = 16;
+const IDENTIFIER_SHADES: u8 = 16;
 const DEFAULT_IDENTIFIER_COLORS: &[&str] = &["bright-green", "magenta", "cyan", "white"];
 
 fn default_identifier_colors() -> Vec<String> {
@@ -919,12 +942,11 @@ fn default_identifier_colors() -> Vec<String> {
 }
 
 fn dark_identifier_rgb(target: (u8, u8, u8)) -> (u8, u8, u8) {
-    const DARK_RATIO: f64 = 0.5;
     let dim = dim_ansi_rgb(nearest_ansi16(target));
     max_rgb(
-        (target.0 as f64 * DARK_RATIO).round() as u8,
-        (target.1 as f64 * DARK_RATIO).round() as u8,
-        (target.2 as f64 * DARK_RATIO).round() as u8,
+        target.0.div_ceil(2),
+        target.1.div_ceil(2),
+        target.2.div_ceil(2),
         dim,
     )
 }
@@ -1023,6 +1045,10 @@ fn nearest_xterm_256(r: u8, g: u8, b: u8) -> u8 {
     }
 }
 
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "Each level is in 0..=5, so the largest palette index is 231."
+)]
 fn nearest_xterm_cube_color(r: u8, g: u8, b: u8) -> u8 {
     let r = nearest_xterm_cube_level(r);
     let g = nearest_xterm_cube_level(g);
@@ -1034,10 +1060,19 @@ fn nearest_xterm_cube_level(value: u8) -> u8 {
     match value {
         0..=47 => 0,
         48..=114 => 1,
-        _ => ((value as u16 - 35) / 40).min(5) as u8,
+        115..=154 => 2,
+        155..=194 => 3,
+        195..=234 => 4,
+        _ => 5,
     }
 }
 
+#[expect(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "The channel sum is at most 765, subtraction is guarded, and the gray index is capped at 23 before adding 232."
+)]
 fn nearest_xterm_gray_color(r: u8, g: u8, b: u8) -> u8 {
     let average = (u16::from(r) + u16::from(g) + u16::from(b)) / 3;
     let gray = if average <= 8 {
@@ -1048,6 +1083,11 @@ fn nearest_xterm_gray_color(r: u8, g: u8, b: u8) -> u8 {
     232 + gray as u8
 }
 
+#[expect(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    reason = "Palette arms bound the cube index to 0..=215 (three base-six digits) and gray levels to 8..=238."
+)]
 fn xterm_256_rgb(color: u8) -> (u8, u8, u8) {
     const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
     match color {
@@ -1072,9 +1112,9 @@ fn xterm_256_rgb(color: u8) -> (u8, u8, u8) {
         16..=231 => {
             let idx = color - 16;
             (
-                CUBE[(idx / 36) as usize],
-                CUBE[((idx % 36) / 6) as usize],
-                CUBE[(idx % 6) as usize],
+                CUBE[usize::from(idx / 36)],
+                CUBE[usize::from((idx % 36) / 6)],
+                CUBE[usize::from(idx % 6)],
             )
         }
         232..=255 => {
@@ -1084,11 +1124,15 @@ fn xterm_256_rgb(color: u8) -> (u8, u8, u8) {
     }
 }
 
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "Three squared byte differences sum to at most 195075, which fits in u32."
+)]
 fn color_distance(left: (u8, u8, u8), right: (u8, u8, u8)) -> u32 {
-    let dr = i32::from(left.0) - i32::from(right.0);
-    let dg = i32::from(left.1) - i32::from(right.1);
-    let db = i32::from(left.2) - i32::from(right.2);
-    (dr * dr + dg * dg + db * db) as u32
+    let dr = u32::from(left.0.abs_diff(right.0));
+    let dg = u32::from(left.1.abs_diff(right.1));
+    let db = u32::from(left.2.abs_diff(right.2));
+    dr * dr + dg * dg + db * db
 }
 
 fn parse_mode(value: &str) -> Result<ColorMode, String> {
@@ -1199,7 +1243,7 @@ mod tests {
         overrides: &[(&str, &str)],
     ) -> String {
         let mut theme = format!(
-            r##"
+            r"
 name: custom
 mode: hex32
 palette:
@@ -1208,12 +1252,12 @@ palette:
   yellow: yellow
   error: dark-red
   bg: black
-"##,
+",
         );
         theme.push_str(extra);
         theme.push_str("styles:\n");
         for token in REQUIRED_STYLE_TOKENS {
-            theme.push_str(&format!("  \"{token}\":\n"));
+            crate::append_format(&mut theme, format_args!("  \"{token}\":\n"));
             if let Some((_, override_spec)) = overrides
                 .iter()
                 .find(|(override_token, _)| *override_token == *token)
@@ -1475,10 +1519,10 @@ identifiers:
     fn theme_identifier_colors_validate_color_refs() {
         let err = parse_theme_yaml(
             &full_theme(
-                r##"
+                r"
 identifiers:
   colors: [missing-alias]
-"##,
+",
             ),
             TerminalColorMode::TrueColor,
         )
@@ -1559,7 +1603,7 @@ identifiers:
 
     #[test]
     fn detects_unknown_style_token_and_alias_cycle() {
-        let invalid = r#"
+        let invalid = r"
 name: bad
 palette:
   a: b
@@ -1567,7 +1611,7 @@ palette:
 styles:
   nope:
     fg: a
-"#;
+";
         assert!(parse_theme_yaml(invalid, TerminalColorMode::TrueColor)
             .expect_err("invalid")
             .contains("unsupported style token"));
@@ -1587,10 +1631,10 @@ styles:
 
     #[test]
     fn root_styles_type_error_names_styles_without_empty_token() {
-        let invalid = r#"
+        let invalid = r"
 name: bad
 styles: nope
-"#;
+";
 
         assert_eq!(
             parse_theme_yaml(invalid, TerminalColorMode::TrueColor).expect_err("invalid"),

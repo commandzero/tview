@@ -30,11 +30,10 @@ impl App {
             &input_filename,
             saved_view.explicit_locale.as_deref(),
         );
-        let filename = saved_view
-            .target_path
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "<no saved view path>".to_owned());
+        let filename = saved_view.target_path.as_ref().map_or_else(
+            || "<no saved view path>".to_owned(),
+            |path| path.display().to_string(),
+        );
         self.view_modal = Some(ViewModal {
             filename,
             yaml,
@@ -86,7 +85,7 @@ impl App {
                 saved_view.explicit_locale.as_deref(),
             )
         });
-        let Some(saved_view) = &mut self.saved_view else {
+        let Some((saved_view, yaml)) = self.saved_view.as_mut().zip(current_yaml) else {
             self.message = Some("saved views are disabled".to_owned());
             return;
         };
@@ -101,7 +100,7 @@ impl App {
             modal.confirming_overwrite = true;
             return;
         }
-        modal.yaml = current_yaml.expect("saved view available");
+        modal.yaml = yaml;
 
         match write_saved_view_atomic(&target_path, &modal.yaml) {
             Ok(()) => {
@@ -121,7 +120,7 @@ impl App {
     pub(super) fn input_filename(&self) -> String {
         self.source.elastic_context().map_or_else(
             || self.source.saved_view_filename(),
-            |context| context.safe_identity(),
+            super::super::ingest::source::ElasticContextTarget::safe_identity,
         )
     }
 }

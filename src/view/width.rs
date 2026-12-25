@@ -2,6 +2,7 @@ use super::{ColumnWidthMode, TableView};
 use unicode_width::UnicodeWidthStr;
 
 impl TableView {
+    #[must_use]
     pub fn with_column_width_mode(mut self, mode: ColumnWidthMode) -> Self {
         self.column_width_mode = mode;
         self
@@ -65,7 +66,8 @@ impl TableView {
     }
 
     pub fn set_all_column_widths(&mut self, width: usize) {
-        self.column_width_mode = ColumnWidthMode::Fixed(width.clamp(1, u16::MAX as usize) as u16);
+        self.column_width_mode =
+            ColumnWidthMode::Fixed(u16::try_from(width.max(1)).unwrap_or(u16::MAX));
         self.column_widths.clear();
         self.computed_column_widths_cache.clear();
         self.column_width_modified = (0..self.source_column_count()).collect();
@@ -177,7 +179,7 @@ impl TableView {
 
     fn automatic_source_widths(&self) -> Vec<usize> {
         if let ColumnWidthMode::Fixed(width) = self.column_width_mode {
-            return vec![width as usize; self.source_column_count()];
+            return vec![usize::from(width); self.source_column_count()];
         }
         let mut widths = self.sample_widths_through_schema();
         self.cap_automatic_widths(&mut widths);
@@ -213,7 +215,7 @@ impl TableView {
 
     pub(super) fn computed_column_widths(&self, mode: ColumnWidthMode) -> Vec<usize> {
         if let ColumnWidthMode::Fixed(width) = mode {
-            return vec![width as usize; self.source_column_count()];
+            return vec![usize::from(width); self.source_column_count()];
         }
 
         let mut rows = Vec::new();
@@ -289,7 +291,7 @@ impl TableView {
 pub fn column_widths(rows: &[Vec<String>], mode: ColumnWidthMode, gap: usize) -> Vec<usize> {
     let column_count = rows.iter().map(Vec::len).max().unwrap_or(0);
     match mode {
-        ColumnWidthMode::Fixed(width) => vec![width as usize; column_count],
+        ColumnWidthMode::Fixed(width) => vec![usize::from(width); column_count],
         ColumnWidthMode::Max => (0..column_count)
             .map(|column| {
                 rows.iter()

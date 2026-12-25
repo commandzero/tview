@@ -9,6 +9,9 @@ use super::{CellValue, ColumnId, SourceGeneration, SourceQueryTask, SourceResult
 
 #[cfg(feature = "sqlite")]
 pub const DEFAULT_SQLITE_SOURCE_LIMIT: usize = 1_000;
+#[cfg(feature = "sqlite")]
+pub(crate) const SQLITE_LIMIT: NonZeroUsize = NonZeroUsize::new(DEFAULT_SQLITE_SOURCE_LIMIT)
+    .expect("the default must be nonzero at compile time");
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum NullPlacement {
@@ -132,6 +135,7 @@ pub enum SourceFilterOperator {
 }
 
 impl SourceFilterOperator {
+    #[must_use]
     pub fn requires_operand(self) -> bool {
         !matches!(self, Self::IsNull | Self::IsNotNull)
     }
@@ -168,6 +172,8 @@ pub struct SourceFilter {
 }
 
 impl SourceFilter {
+    /// # Errors
+    /// Returns an error if the operand is invalid for the filter operator.
     pub fn validate(&self) -> Result<(), SourceQueryValidationError> {
         let valid_operand_shape = if self.operator.requires_operand() {
             matches!(self.operand, Some(ref operand) if !matches!(operand, SourceOperand::Null))
@@ -205,6 +211,7 @@ pub struct SourceQuery {
 }
 
 impl SourceQuery {
+    #[must_use]
     pub fn new(generation: SourceGeneration, limit: NonZeroUsize) -> Self {
         Self {
             generation,
@@ -216,11 +223,9 @@ impl SourceQuery {
     }
 
     #[cfg(feature = "sqlite")]
+    #[must_use]
     pub fn sqlite_default(generation: SourceGeneration) -> Self {
-        Self::new(
-            generation,
-            NonZeroUsize::new(DEFAULT_SQLITE_SOURCE_LIMIT).expect("non-zero SQLite default"),
-        )
+        Self::new(generation, SQLITE_LIMIT)
     }
 }
 
@@ -276,7 +281,8 @@ pub struct SourceQueryCoordinator {
     progress: SourceQueryProgress,
     worker: Option<tokio::sync::mpsc::UnboundedSender<SourceQueryJob>>,
     latest_worker_revision: Arc<AtomicU64>,
-    worker_handle: Option<tokio::task::JoinHandle<()>>,
+    worker_handle: Result<tokio::task::JoinHandle<()>, String>,
+    dispatch_failed: bool,
     worker_done: mpsc::Receiver<()>,
     receiver: mpsc::Receiver<SourceQueryJobResult>,
 }
@@ -298,19 +304,22 @@ impl Default for SourceQueryCoordinator {
         let (worker_done_sender, worker_done) = mpsc::channel();
         let latest_worker_revision = Arc::new(AtomicU64::new(0));
         let worker_revision = latest_worker_revision.clone();
-        let worker_handle = source_runtime_handle().spawn(source_query_worker(
-            worker_receiver,
-            worker_revision,
-            sender,
-            worker_done_sender,
-        ));
+        let worker_handle = source_runtime_handle().map(|handle| {
+            handle.spawn(source_query_worker(
+                worker_receiver,
+                worker_revision,
+                sender,
+                worker_done_sender,
+            ))
+        });
         Self {
             next_revision: 1,
             latest_requested: 0,
             progress: SourceQueryProgress::Idle,
             worker: Some(worker),
             latest_worker_revision,
-            worker_handle: Some(worker_handle),
+            worker_handle,
+            dispatch_failed: false,
             worker_done,
             receiver,
         }
@@ -325,11 +334,10 @@ impl SourceQueryCoordinator {
         self.progress = SourceQueryProgress::Pending { revision };
         self.latest_worker_revision
             .store(revision, Ordering::Release);
-        self.worker
+        self.dispatch_failed = self
+            .worker
             .as_ref()
-            .expect("source query worker is active")
-            .send(SourceQueryJob { revision, task })
-            .expect("source query worker accepts jobs");
+            .is_none_or(|worker| worker.send(SourceQueryJob { revision, task }).is_err());
         revision
     }
     /// Invalidate every queued or running request before a synchronous reload.
@@ -344,24 +352,43 @@ impl SourceQueryCoordinator {
         revision
     }
 
+    #[must_use]
     pub fn latest_revision(&self) -> u64 {
         self.latest_requested
     }
 
+    #[must_use]
     pub fn progress(&self) -> &SourceQueryProgress {
         &self.progress
     }
 
+    #[must_use]
     pub fn is_pending(&self) -> bool {
         matches!(self.progress, SourceQueryProgress::Pending { .. })
     }
 
     pub fn poll(&mut self) -> Option<SourceQueryCoordinatorEvent> {
+        // Drain after checking the worker so its final result wins over shutdown.
+        let stopped = self
+            .worker_handle
+            .as_ref()
+            .is_ok_and(tokio::task::JoinHandle::is_finished);
         let mut latest = None;
         while let Ok(result) = self.receiver.try_recv() {
             if result.revision == self.latest_requested {
                 latest = Some(result);
             }
+        }
+        if latest.is_none() && self.is_pending() && (self.dispatch_failed || stopped) {
+            let message = self
+                .worker_handle
+                .as_ref()
+                .err()
+                .map_or("source query worker stopped", String::as_str);
+            latest = Some(SourceQueryJobResult {
+                revision: self.latest_requested,
+                result: Err(anyhow::anyhow!("{message}")),
+            });
         }
         let result = latest?;
         let revision = result.revision;
@@ -389,25 +416,25 @@ impl Drop for SourceQueryCoordinator {
     fn drop(&mut self) {
         self.worker.take();
         let _ = self.worker_done.recv();
-        self.worker_handle.take();
     }
 }
 
-fn source_runtime_handle() -> tokio::runtime::Handle {
-    tokio::runtime::Handle::try_current().unwrap_or_else(|_| {
-        static FALLBACK_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-        FALLBACK_RUNTIME
-            .get_or_init(|| {
-                tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .thread_name("tview-runtime")
-                    .enable_all()
-                    .build()
-                    .expect("fallback Tokio runtime")
-            })
-            .handle()
-            .clone()
-    })
+fn source_runtime_handle() -> Result<tokio::runtime::Handle, String> {
+    static FALLBACK_RUNTIME: OnceLock<std::io::Result<tokio::runtime::Runtime>> = OnceLock::new();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        return Ok(handle);
+    }
+    FALLBACK_RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("tview-runtime")
+                .enable_all()
+                .build()
+        })
+        .as_ref()
+        .map(|runtime| runtime.handle().clone())
+        .map_err(|error| format!("cannot start source query runtime: {error}"))
 }
 
 async fn source_query_worker(
@@ -481,6 +508,7 @@ async fn run_blocking_source_query_task(
 }
 
 impl CapabilityStatus {
+    #[must_use]
     pub fn is_supported(&self) -> bool {
         matches!(self, Self::Supported)
     }
@@ -494,6 +522,7 @@ pub struct SourceOperationCapabilities {
 }
 
 impl SourceOperationCapabilities {
+    #[must_use]
     pub fn supports_filter(&self, operator: SourceFilterOperator) -> bool {
         self.filters.contains(&operator)
     }
@@ -516,17 +545,17 @@ mod tests {
     use super::*;
 
     fn result(generation: SourceGeneration, rows: Vec<Vec<String>>) -> super::super::SourceResult {
-        let column_count = rows.first().map(Vec::len).unwrap_or(0);
+        let column_count = rows.first().map_or(0, Vec::len);
         let definition = super::super::TableDefinition {
             generation,
             columns: (0..column_count)
                 .map(|ordinal| super::super::ColumnDefinition {
                     id: ColumnId {
                         generation,
-                        ordinal: ordinal as u32,
+                        ordinal: u32::try_from(ordinal).unwrap(),
                     },
                     source_identity: super::super::ColumnSourceIdentity::Positional(ordinal),
-                    display_name: format!("column {}", ordinal + 1),
+                    display_name: format!("column {}", crate::table::one_based(ordinal)),
                     source_declared_type: None,
                     source_type: super::super::LogicalType::Text,
                     type_origin: super::super::TypeOrigin::Inferred,
@@ -646,6 +675,20 @@ mod tests {
             non_finite.validate(),
             Err(SourceQueryValidationError::NonFiniteOperand)
         );
+    }
+
+    #[test]
+    fn unavailable_worker_fails_the_latest_request_once() {
+        let mut coordinator = SourceQueryCoordinator::default();
+        coordinator.worker.take();
+        let revision = coordinator.request(SourceQueryTask::Blocking(Box::new(|| {
+            anyhow::bail!("should not run")
+        })));
+        assert!(
+            matches!(coordinator.poll(), Some(SourceQueryCoordinatorEvent::Failed {revision: failed, ..}) if failed == revision)
+        );
+        assert!(!coordinator.is_pending());
+        assert!(coordinator.poll().is_none());
     }
 
     #[test]

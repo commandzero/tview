@@ -19,7 +19,7 @@ fn applies_saved_column_width_alignment_and_visibility() {
         Viewport::new(10, 3),
     );
     let parsed = crate::saved_views::parse_saved_view_yaml(
-        r#"
+        r"
 name: counts
 filenames: [counts.csv]
 source: {}
@@ -30,7 +30,7 @@ view:
       width: 12
     Hidden:
       visible: false
-"#,
+",
     )
     .expect("parse");
     view.install_saved_binding(parsed.view.view, true);
@@ -99,7 +99,7 @@ fn search_and_text_filter_match_raw_or_rendered_values() {
         Viewport::new(10, 1),
     );
     let parsed = crate::saved_views::parse_saved_view_yaml(
-        r#"
+        r"
 name: counts
 filenames: [counts.csv]
 source: {}
@@ -108,7 +108,7 @@ view:
     Count:
       type: integer
       format: locale
-"#,
+",
     )
     .expect("parse");
     let mut config = parsed.view.view;
@@ -136,7 +136,7 @@ fn saved_type_metadata_enables_date_semver_and_ip_sorting() {
             &["2024-01-01T00:00:00Z"],
             &["2023-12-31T23:00:00Z"],
         ],
-        r#"
+        r"
 name: dates
 filenames: [dates.csv]
 source: {}
@@ -144,12 +144,12 @@ view:
   columns:
     Created:
       type: date
-"#,
+",
         &[&["2023-12-31T23:00:00Z"], &["2024-01-01T00:00:00Z"]],
     );
     assert_saved_type_sort(
         &[&["Version"], &["1.10.0"], &["1.2.0"]],
-        r#"
+        r"
 name: versions
 filenames: [versions.csv]
 source: {}
@@ -157,12 +157,12 @@ view:
   columns:
     Version:
       type: semver
-"#,
+",
         &[&["1.2.0"], &["1.10.0"]],
     );
     assert_saved_type_sort(
         &[&["Address"], &["2001:db8::1"], &["10.0.0.2"]],
-        r#"
+        r"
 name: ips
 filenames: [ips.csv]
 source: {}
@@ -170,7 +170,7 @@ view:
   columns:
     Address:
       type: ip
-"#,
+",
         &[&["10.0.0.2"], &["2001:db8::1"]],
     );
 }

@@ -64,7 +64,7 @@ fn committed_json_opening_choices_survive_reload() {
             .expect("committed")
             .json_path
             .as_ref()
-            .map(|path| path.as_str()),
+            .map(crate::ingest::StructuredPath::as_str),
         Some("/payload")
     );
     json.reload().expect("reload selected JSON");

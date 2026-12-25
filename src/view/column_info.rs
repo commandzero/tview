@@ -53,11 +53,10 @@ impl TableView {
             .sort_keys
             .iter()
             .find(|key| key.column == source_column)
-            .map(|key| match key.direction {
+            .map_or(ColumnSortChoice::None, |key| match key.direction {
                 SortDirection::Ascending => ColumnSortChoice::Ascending,
                 SortDirection::Descending => ColumnSortChoice::Descending,
-            })
-            .unwrap_or(ColumnSortChoice::None);
+            });
         let definition_column = self
             .table_definition
             .as_ref()
@@ -70,7 +69,7 @@ impl TableView {
                 .as_ref()
                 .and_then(|header| header.get(source_column))
                 .cloned()
-                .unwrap_or_else(|| format!("Column {}", source_column + 1)),
+                .unwrap_or_else(|| format!("Column {}", crate::table::one_based(source_column))),
             visible: self.source_column_visible(source_column),
             alignment: self
                 .column_alignment_overrides
@@ -124,7 +123,7 @@ impl TableView {
         };
         #[cfg(feature = "saved-views")]
         self.supersede_bound_column(source_column, update.clear_filters);
-        self.set_column_presentation(source_column, &update);
+        self.set_column_presentation(source_column, update);
         if update.clear_filters {
             self.filters.retain(|filter| filter.column != source_column);
         }
@@ -163,7 +162,7 @@ impl TableView {
         }
     }
 
-    fn set_column_presentation(&mut self, source_column: usize, update: &ColumnInfoUpdate) {
+    fn set_column_presentation(&mut self, source_column: usize, update: ColumnInfoUpdate) {
         if update.visible {
             self.hidden_columns.remove(&source_column);
         } else if self.column_count() > 1 {

@@ -73,8 +73,7 @@ impl TableView {
         if let Some(display) = self.column_display.get_mut(source_column) {
             display.column_type = column_view
                 .column_type
-                .map(column_type_metadata)
-                .unwrap_or(inferred_column_type);
+                .map_or(inferred_column_type, column_type_metadata);
             display.type_explicit = column_view.column_type.is_some();
             display.format = column_view
                 .format
@@ -342,7 +341,7 @@ impl SavedColumnWidths {
         use crate::saved_views::ColumnWidth;
 
         let measured = match width {
-            ColumnWidth::Fixed(width) => return (width as usize).max(1),
+            ColumnWidth::Fixed(width) => return usize::from(width).max(1),
             ColumnWidth::Header => &self.header,
             ColumnWidth::Content => &self.content,
             ColumnWidth::Mode => &self.mode,

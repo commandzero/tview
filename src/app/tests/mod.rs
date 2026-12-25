@@ -106,7 +106,7 @@ impl MockElasticsearch {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let worker = std::thread::spawn(move || {
-            serve_mock_requests(listener, responses, &worker_requests, &worker_stop);
+            serve_mock_requests(&listener, responses, &worker_requests, &worker_stop);
         });
         Self {
             endpoint,
@@ -127,7 +127,7 @@ impl MockElasticsearch {
 
 #[cfg(feature = "elasticsearch")]
 fn serve_mock_requests(
-    listener: TcpListener,
+    listener: &TcpListener,
     responses: Vec<MockElasticsearchResponse>,
     requests: &Mutex<Vec<String>>,
     stop: &AtomicBool,
@@ -151,7 +151,7 @@ fn serve_mock_requests(
         };
         requests.lock().unwrap().push(request);
         let response = responses.next().expect("unexpected Elasticsearch request");
-        write_mock_response(&mut stream, response);
+        write_mock_response(&mut stream, &response);
     }
 }
 
@@ -163,7 +163,7 @@ fn read_mock_request(stream: &mut std::net::TcpStream) -> Option<String> {
         let count = read_mock_chunk(stream, &mut chunk, "request")?;
         request.extend_from_slice(&chunk[..count]);
         if let Some(index) = request.windows(4).position(|window| window == b"\r\n\r\n") {
-            break index + 4;
+            break index.checked_add(4).expect("complete header delimiter");
         }
     };
     let header = String::from_utf8_lossy(&request[..header_end]);
@@ -200,7 +200,7 @@ fn read_mock_chunk(
 }
 
 #[cfg(feature = "elasticsearch")]
-fn write_mock_response(stream: &mut std::net::TcpStream, response: MockElasticsearchResponse) {
+fn write_mock_response(stream: &mut std::net::TcpStream, response: &MockElasticsearchResponse) {
     if !response.delay.is_zero() {
         std::thread::sleep(response.delay);
     }

@@ -39,10 +39,22 @@ impl TableView {
     }
 
     pub fn page_by(&mut self, row_pages: isize, column_pages: isize, count: usize) {
-        let count = count.max(1) as isize;
-        let row_delta = row_pages * self.viewport.height.max(1) as isize * count;
-        let column_delta = column_pages * self.viewport.width.max(1) as isize * count;
-        self.move_by(row_delta, column_delta);
+        // Page motion, like move_by, clamps at the first or last reachable cell.
+        let target = |start: usize, pages: isize, size: usize| {
+            let distance = pages
+                .unsigned_abs()
+                .saturating_mul(size.max(1))
+                .saturating_mul(count.max(1));
+            if pages.is_negative() {
+                start.saturating_sub(distance)
+            } else {
+                start.saturating_add(distance)
+            }
+        };
+        self.goto(
+            target(self.cursor.row, row_pages, self.viewport.height),
+            target(self.cursor.column, column_pages, self.viewport.width),
+        );
     }
 
     pub fn goto_top(&mut self) {
@@ -121,14 +133,20 @@ impl TableView {
             .min(self.column_count().saturating_sub(1));
         if self.cursor.row < self.viewport.origin.row {
             self.viewport.origin.row = self.cursor.row;
-        } else if self.cursor.row >= self.viewport.origin.row + self.viewport.height {
-            self.viewport.origin.row = self.cursor.row + 1 - self.viewport.height;
+        } else if self.cursor.row.abs_diff(self.viewport.origin.row) >= self.viewport.height {
+            self.viewport.origin.row = self
+                .cursor
+                .row
+                .saturating_sub(self.viewport.height.saturating_sub(1));
         }
 
         if self.cursor.column < self.viewport.origin.column {
             self.viewport.origin.column = self.cursor.column;
-        } else if self.cursor.column >= self.viewport.origin.column + self.viewport.width {
-            self.viewport.origin.column = self.cursor.column + 1 - self.viewport.width;
+        } else if self.cursor.column.abs_diff(self.viewport.origin.column) >= self.viewport.width {
+            self.viewport.origin.column = self
+                .cursor
+                .column
+                .saturating_sub(self.viewport.width.saturating_sub(1));
         }
     }
 }

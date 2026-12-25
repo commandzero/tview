@@ -29,6 +29,7 @@ pub(super) fn write_saved_view_atomic(path: &Path, yaml: &str) -> anyhow::Result
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct SavedViewYaml<'a>(pub(super) &'a str);
 
 impl SavedViewYaml<'_> {
@@ -144,14 +145,14 @@ fn split_yaml_inline_comment(line: &str) -> Option<(&str, &str)> {
     let mut quoting = Unquoted;
     for (index, ch) in line.char_indices() {
         quoting = match (&quoting, ch) {
-            (Escaped, _) => Double,
             (Double, '\\') => Escaped,
             (Unquoted, '\'') => Single,
-            (Unquoted, '"') => Double,
+            (Escaped, _) | (Unquoted, '"') => Double,
             (Single, '\'') | (Double, '"') => Unquoted,
-            (Unquoted, '#') if index == 0 || line[..index].ends_with([' ', '\t']) => {
-                let content = line[..index].trim_end();
-                return (!content.is_empty()).then_some((content, &line[index..]));
+            (Unquoted, '#') if index == 0 || line.get(..index)?.ends_with([' ', '\t']) => {
+                let (prefix, comment) = line.split_at(index);
+                let content = prefix.trim_end();
+                return (!content.is_empty()).then_some((content, comment));
             }
             _ => quoting,
         };
@@ -178,7 +179,7 @@ impl SavedViewYamlPathTracker {
             let parent = self.current_path();
             let index = self.sequence_indices.entry(parent).or_insert(0);
             let index_component = index.to_string();
-            *index += 1;
+            *index = index.checked_add(1)?;
             self.stack.push((indent, index_component));
             return self
                 .path_for_mapping(rest)
@@ -202,8 +203,7 @@ impl SavedViewYamlPathTracker {
             let indent = self
                 .stack
                 .last()
-                .map(|(indent, _)| indent.saturating_add(2))
-                .unwrap_or(0);
+                .map_or(0, |(indent, _)| indent.saturating_add(2));
             self.stack.push((indent, key));
         }
         Some(path)

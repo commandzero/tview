@@ -3,6 +3,8 @@ use crate::ingest::OpenedTable;
 
 impl TableView {
     /// Transfer validated opening settings only after the initial result and view bind.
+    /// # Errors
+    /// Returns an error if the options cannot be bound to the active table.
     pub fn initialize_source_configuration(
         &mut self,
         options: crate::ingest::OpenOptions,
@@ -81,7 +83,12 @@ impl TableView {
             self.source_status = Some("Source query replacement is unavailable".to_owned());
             return false;
         };
-        let task = match source.0.borrow_mut().source_query_task(query.clone()) {
+        let mut options = self.committed_source.clone().unwrap_or_default();
+        if native_query_changed {
+            options.native_query.clone_from(&query.native_query);
+            options.table = None;
+        }
+        let task = match source.0.borrow_mut().source_query_task(query) {
             Ok(task) => task,
             Err(error) => {
                 self.source_status = Some(error.to_string());
@@ -98,11 +105,6 @@ impl TableView {
                 return false;
             }
         };
-        let mut options = self.committed_source.clone().unwrap_or_default();
-        if native_query_changed {
-            options.native_query = query.native_query.clone();
-            options.table = None;
-        }
         let revision = self.source_query_coordinator.borrow_mut().request(task);
         self.pending_source = Some(PendingSourceResult {
             revision,
@@ -164,6 +166,8 @@ impl TableView {
         self.latest_activation_error = Some(error);
     }
 
+    /// # Errors
+    /// Returns an error if the latest source request fails to execute or activate.
     pub fn await_latest_source_query(&mut self) -> anyhow::Result<()> {
         while self.source_query_is_pending() {
             self.poll_source_query();
@@ -177,6 +181,8 @@ impl TableView {
         Ok(())
     }
 
+    /// # Errors
+    /// Returns an error if the committed source cannot be reopened or activated.
     pub fn reload_committed_source(
         &mut self,
         source: &crate::ingest::source::InputSource,
@@ -244,7 +250,7 @@ impl TableView {
                 mark_identity,
             } => {
                 next.remap_mark_column(self);
-                next.restore_stable_identities(cursor_identity, mark_identity)?;
+                next.restore_stable_identities(cursor_identity.as_ref(), mark_identity.as_ref())?;
             }
             CandidateRestoration::Reload { cursor_row } => {
                 next.goto(cursor_row, next.cursor.column);
@@ -275,7 +281,7 @@ impl TableView {
             .position(|column| column.id == column_id)?;
         let new_index = super::restore::matching_column(old, new, old_index)?;
         let visible = self.visible_column_for_source(new_index)?;
-        Some((visible, new.columns[new_index].id))
+        Some((visible, new.columns.get(new_index)?.id))
     }
 
     fn commit_candidate(&mut self, mut next: Self, revision: u64) -> anyhow::Result<()> {

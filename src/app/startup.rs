@@ -242,7 +242,7 @@ pub(super) fn prepare_saved_view_invocation(
     let context_identity = config
         .target
         .elastic_context()
-        .map(|context| context.safe_identity());
+        .map(super::super::ingest::source::ElasticContextTarget::safe_identity);
     let selection = match &config.saved_view {
         CliSavedViewSelection::Disabled => None,
         CliSavedViewSelection::Auto => Some(match context_identity.as_deref() {

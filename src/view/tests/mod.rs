@@ -75,7 +75,7 @@ impl TableStore for QueryTestStore {
         Ok(IndexProgress {
             row_count: self.row_count(),
             schema_delta: SchemaDelta::default(),
-            bytes_scanned: self.indexed as u64,
+            bytes_scanned: crate::table::size_u64(self.indexed),
         })
     }
 
@@ -101,11 +101,11 @@ impl TableStore for QueryTestStore {
         }
         let mut current = request.start.0;
         let mut visited = 0;
-        while visited < request.max_rows {
+        for count in 1..=request.max_rows {
             let Some(row) = self.rows.get(current) else {
                 break;
             };
-            visited += 1;
+            visited = count;
             if visitor.visit(RowIndex(current), row).is_break() {
                 return Ok(ScanProgress {
                     visited,
@@ -113,17 +113,14 @@ impl TableStore for QueryTestStore {
                     reached_end: false,
                 });
             }
-            match request.direction {
-                ScanDirection::Forward => current += 1,
-                ScanDirection::Reverse if current > 0 => current -= 1,
-                ScanDirection::Reverse => {
-                    return Ok(ScanProgress {
-                        visited,
-                        next: None,
-                        reached_end: true,
-                    });
-                }
-            }
+            let Some(next) = request.direction.advance(current)? else {
+                return Ok(ScanProgress {
+                    visited,
+                    next: None,
+                    reached_end: true,
+                });
+            };
+            current = next;
         }
         let reached_end = current >= self.rows.len();
         Ok(ScanProgress {
@@ -151,7 +148,7 @@ fn query_test_table(values: &[&str], fail_materialize: bool) -> OpenedTable {
                 Row::new(
                     RowId {
                         generation,
-                        ordinal: ordinal as u64,
+                        ordinal: crate::table::size_u64(ordinal),
                     },
                     vec![CellValue::Text((*value).to_owned())],
                 )

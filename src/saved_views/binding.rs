@@ -18,6 +18,7 @@ pub struct BoundSort {
     pub kind: SortKind,
 }
 impl BoundSort {
+    #[must_use]
     pub fn to_active(
         self,
         type_mode: crate::ops::sort::SortMode,
@@ -141,10 +142,12 @@ impl SavedViewBinding {
         }
     }
 
+    #[must_use]
     pub fn locale(&self) -> Option<&str> {
         self.locale.as_deref()
     }
 
+    #[must_use]
     pub fn nulls(&self) -> Option<crate::table::NullPlacement> {
         self.nulls
     }
@@ -152,6 +155,7 @@ impl SavedViewBinding {
         self.filters.iter().any(Option::is_some)
     }
 
+    #[must_use]
     pub fn has_pending_numeric_filters(&self) -> bool {
         self.filters
             .iter()
@@ -233,8 +237,9 @@ impl SavedViewBinding {
         let mut matched = BTreeSet::new();
 
         for index in 0..column_count {
-            let source_label =
-                source_label(definition, headers, index).expect("source column label");
+            let Some(source_label) = source_label(definition, headers, index) else {
+                continue;
+            };
             let found = if structured {
                 let canonical =
                     definition.and_then(|definition| definition.canonical_column_key(index));
@@ -296,7 +301,8 @@ impl SavedViewBinding {
                 } else {
                     "configured column matched no header"
                 };
-                self.warn(
+                Self::warn(
+                    &mut self.warned,
                     &format!("column:{key}"),
                     format!("view.columns.{key}"),
                     reason,
@@ -305,15 +311,35 @@ impl SavedViewBinding {
             }
         }
 
+        self.advance_operations(
+            definition,
+            headers,
+            structured,
+            &counts,
+            schema_complete,
+            &mut update,
+        );
+        update
+    }
+
+    fn advance_operations(
+        &mut self,
+        definition: Option<&TableDefinition>,
+        headers: &[String],
+        structured: bool,
+        counts: &HashMap<&str, usize>,
+        schema_complete: bool,
+        update: &mut BindingUpdate,
+    ) {
         if !self.sort_edited && !self.sorts.is_empty() {
             let mut resolved = Vec::new();
             let mut used = BTreeSet::new();
-            for index in 0..self.sorts.len() {
-                let Some(sort) = self.sorts[index].as_ref() else {
+            for (index, slot) in self.sorts.iter_mut().enumerate() {
+                let Some(sort) = slot.as_ref() else {
                     continue;
                 };
                 let result =
-                    resolve_reference(definition, headers, structured, &counts, &sort.column);
+                    resolve_reference(definition, headers, structured, counts, &sort.column);
                 match result {
                     Reference::Found(column) => {
                         if used.insert(column) && resolved.len() < MAX_SORT_KEYS {
@@ -332,7 +358,8 @@ impl SavedViewBinding {
                     {
                         let key = format!("sort:{index}");
                         let field = format!("view.sort[{index}].column");
-                        self.warn(
+                        Self::warn(
+                            &mut self.warned,
                             &key,
                             field,
                             if result == Reference::Ambiguous {
@@ -340,26 +367,26 @@ impl SavedViewBinding {
                             } else {
                                 "configured sort references a missing column"
                             },
-                            &mut update,
+                            update,
                         );
-                        self.sorts[index] = None;
+                        *slot = None;
                     }
                     _ => {}
                 }
             }
             if resolved != self.emitted_sorts {
-                self.emitted_sorts = resolved.clone();
+                self.emitted_sorts.clone_from(&resolved);
                 update.sorts = Some(resolved);
             }
             if schema_complete || self.sorts.iter().all(Option::is_none) {
                 self.sorts.clear();
             }
         }
-        for index in 0..self.filters.len() {
-            let Some(filter) = self.filters[index].as_ref() else {
+        for (index, slot) in self.filters.iter_mut().enumerate() {
+            let Some(filter) = slot.as_ref() else {
                 continue;
             };
-            match resolve_reference(definition, headers, structured, &counts, &filter.column) {
+            match resolve_reference(definition, headers, structured, counts, &filter.column) {
                 Reference::Found(column) => update.filters.push(BoundFilter {
                     index,
                     column,
@@ -375,7 +402,8 @@ impl SavedViewBinding {
                 {
                     let key = format!("filter:{index}");
                     let field = format!("view.filters[{index}].column");
-                    self.warn(
+                    Self::warn(
+                        &mut self.warned,
                         &key,
                         field,
                         if result == Reference::Ambiguous {
@@ -383,14 +411,13 @@ impl SavedViewBinding {
                         } else {
                             "configured filter references a missing column"
                         },
-                        &mut update,
+                        update,
                     );
-                    self.filters[index] = None;
+                    *slot = None;
                 }
                 _ => {}
             }
         }
-        update
     }
 
     /// Report application using the consumer's existing filter parser and numeric profile.
@@ -401,7 +428,8 @@ impl SavedViewBinding {
         outcome: FilterBindingOutcome,
         profile_definitive: bool,
     ) -> Option<SavedViewWarning> {
-        self.filters.get(index)?.as_ref()?;
+        let slot = self.filters.get_mut(index)?;
+        slot.as_ref()?;
         let warning = match outcome {
             FilterBindingOutcome::Installed => None,
             FilterBindingOutcome::NumericUnavailable if !profile_definitive => return None,
@@ -410,7 +438,7 @@ impl SavedViewBinding {
             }
             FilterBindingOutcome::Invalid(message) => Some(format!("invalid filter: {message}")),
         };
-        self.filters[index] = None;
+        *slot = None;
         warning.and_then(|message| {
             let identity = format!("filter:{index}");
             self.warned.insert(identity).then(|| SavedViewWarning {
@@ -420,8 +448,14 @@ impl SavedViewBinding {
         })
     }
 
-    fn warn(&mut self, identity: &str, field: String, message: &str, update: &mut BindingUpdate) {
-        if self.warned.insert(identity.to_owned()) {
+    fn warn(
+        warned: &mut BTreeSet<String>,
+        identity: &str,
+        field: String,
+        message: &str,
+        update: &mut BindingUpdate,
+    ) {
+        if warned.insert(identity.to_owned()) {
             update.warnings.push(SavedViewWarning {
                 field,
                 message: message.to_owned(),
@@ -441,9 +475,16 @@ fn label_index(definition: Option<&TableDefinition>) -> (bool, HashMap<&str, usi
         })
     });
     let mut counts = HashMap::new();
-    if structured {
-        for column in &definition.expect("typed structured source").columns {
-            *counts.entry(column.display_name.as_str()).or_insert(0usize) += 1;
+    if let Some(definition) = definition.filter(|_| structured) {
+        for column in &definition.columns {
+            let count = counts.entry(column.display_name.as_str()).or_insert(0usize);
+            #[expect(
+                clippy::arithmetic_side_effects,
+                reason = "Each entry counts a subset of the columns in one Vec."
+            )]
+            {
+                *count += 1;
+            }
         }
     }
     (structured, counts)
@@ -481,13 +522,11 @@ fn resolve_reference(
             match counts.get(key).copied().unwrap_or(0) {
                 count if count > 1 => return Reference::Ambiguous,
                 1 => {
-                    return Reference::Found(
-                        definition
-                            .columns
-                            .iter()
-                            .position(|column| column.display_name == key)
-                            .expect("counted source display label"),
-                    )
+                    return definition
+                        .columns
+                        .iter()
+                        .position(|column| column.display_name == key)
+                        .map_or(Reference::Missing, Reference::Found);
                 }
                 _ => {}
             }

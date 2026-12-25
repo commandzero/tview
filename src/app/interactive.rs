@@ -13,17 +13,16 @@ pub(super) fn select_table_modal(
     let selectable = relations
         .iter()
         .enumerate()
-        .filter_map(|(index, relation)| relation.is_selectable().then_some(index))
+        .filter(|(_, relation)| relation.is_selectable())
         .collect::<Vec<_>>();
-    if selectable.is_empty() {
+    let Some(mut selected) = selectable.first() else {
         return Ok(None);
-    }
-    let mut selected = selectable[0];
+    };
     loop {
         terminal.terminal_mut().draw(|frame| {
             ui::render_relation_picker_with_theme(
                 relations,
-                selected,
+                selected.0,
                 popup_area(frame.area()),
                 frame.buffer_mut(),
                 theme,
@@ -33,23 +32,19 @@ pub(super) fn select_table_modal(
             continue;
         };
         match event.code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => return Ok(None),
+            KeyCode::Esc | KeyCode::Char('q' | 'Q') => return Ok(None),
             KeyCode::Enter => {
-                return Ok(Some(relations[selected].metadata.name.clone()));
+                return Ok(Some(selected.1.metadata.name.clone()));
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                let position = selectable
-                    .iter()
-                    .position(|index| *index == selected)
-                    .unwrap_or_default();
-                selected = selectable[position.saturating_sub(1)];
+                if let Some(previous) = selectable.iter().rev().find(|entry| entry.0 < selected.0) {
+                    selected = previous;
+                }
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                let position = selectable
-                    .iter()
-                    .position(|index| *index == selected)
-                    .unwrap_or_default();
-                selected = selectable[(position + 1).min(selectable.len() - 1)];
+                if let Some(next) = selectable.iter().find(|entry| entry.0 > selected.0) {
+                    selected = next;
+                }
             }
             _ => {}
         }
@@ -172,8 +167,10 @@ fn render_popup(app: &App, frame: &mut ratatui::Frame<'_>) {
 fn popup_area(area: ratatui::layout::Rect) -> ratatui::layout::Rect {
     let width = (area.width.saturating_mul(3) / 4).max(20).min(area.width);
     let height = (area.height.saturating_mul(3) / 4).max(5).min(area.height);
-    let x = area.x + area.width.saturating_sub(width) / 2;
-    let y = area.y + area.height.saturating_sub(height) / 2;
+    let x = area.x.saturating_add(area.width.saturating_sub(width) / 2);
+    let y = area
+        .y
+        .saturating_add(area.height.saturating_sub(height) / 2);
     ratatui::layout::Rect::new(x, y, width, height)
 }
 
@@ -205,8 +202,8 @@ fn help_popup_area(area: ratatui::layout::Rect) -> ratatui::layout::Rect {
         return area;
     }
     ratatui::layout::Rect::new(
-        area.x + 1,
-        area.y + 1,
+        area.x.saturating_add(1),
+        area.y.saturating_add(1),
         area.width.saturating_sub(2),
         area.height.saturating_sub(2),
     )

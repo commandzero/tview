@@ -38,7 +38,7 @@ impl<'a> CaseInsensitiveQuery<'a> {
                 .as_bytes()
                 .windows(self.raw.len())
                 .position(|window| window.eq_ignore_ascii_case(self.raw.as_bytes()))
-                .map(|start| start..start + self.raw.len());
+                .and_then(|start| Some(start..start.checked_add(self.raw.len())?));
         }
         self.unicode_matcher()?
             .find(value)
@@ -76,9 +76,9 @@ impl Iterator for MatchRanges<'_, '_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let range = self.query.find(self.value.get(self.offset..)?)?;
-        let start = self.offset + range.start;
-        let end = self.offset + range.end;
-        self.offset = end.max(start + 1);
+        let start = self.offset.checked_add(range.start)?;
+        let end = self.offset.checked_add(range.end)?;
+        self.offset = end;
         Some(start..end)
     }
 }
@@ -109,6 +109,7 @@ mod query_tests {
     }
 }
 
+#[must_use]
 pub fn find_match(
     rows: &[Vec<String>],
     start: Position,
@@ -123,7 +124,7 @@ pub fn find_match(
 
     for _ in 0..cell_count(rows) {
         position = next_position(rows, position, direction)?;
-        if query.matches(&rows[position.row][position.column]) {
+        if query.matches(rows.get(position.row)?.get(position.column)?) {
             return Some(position);
         }
     }
@@ -155,9 +156,11 @@ fn last_position(rows: &[Vec<String>]) -> Option<Position> {
         .enumerate()
         .rev()
         .find(|(_, row)| !row.is_empty())
-        .map(|(row, row_values)| Position {
-            row,
-            column: row_values.len() - 1,
+        .and_then(|(row, row_values)| {
+            Some(Position {
+                row,
+                column: row_values.len().checked_sub(1)?,
+            })
         })
 }
 
@@ -173,26 +176,27 @@ fn next_position(
 }
 
 fn next_forward_position(rows: &[Vec<String>], position: Position) -> Option<Position> {
-    if rows[position.row].get(position.column + 1).is_some() {
+    let column = position.column.checked_add(1)?;
+    if rows.get(position.row)?.get(column).is_some() {
         return Some(Position {
             row: position.row,
-            column: position.column + 1,
+            column,
         });
     }
 
     rows.iter()
         .enumerate()
-        .skip(position.row + 1)
+        .skip(position.row.checked_add(1)?)
         .find(|(_, row)| !row.is_empty())
         .map(|(row, _)| Position { row, column: 0 })
         .or_else(|| first_position(rows))
 }
 
 fn next_reverse_position(rows: &[Vec<String>], position: Position) -> Option<Position> {
-    if position.column > 0 {
+    if let Some(column) = position.column.checked_sub(1) {
         return Some(Position {
             row: position.row,
-            column: position.column - 1,
+            column,
         });
     }
 
@@ -201,9 +205,11 @@ fn next_reverse_position(rows: &[Vec<String>], position: Position) -> Option<Pos
         .take(position.row)
         .rev()
         .find(|(_, row)| !row.is_empty())
-        .map(|(row, row_values)| Position {
-            row,
-            column: row_values.len() - 1,
+        .and_then(|(row, row_values)| {
+            Some(Position {
+                row,
+                column: row_values.len().checked_sub(1)?,
+            })
         })
         .or_else(|| last_position(rows))
 }

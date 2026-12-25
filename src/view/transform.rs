@@ -210,9 +210,7 @@ impl TableView {
         let numeric_profiles = definition
             .columns
             .iter()
-            .map(|column| {
-                base_columns.numeric_profile(ColumnIndex::new(column.id.ordinal as usize))
-            })
+            .map(|column| base_columns.numeric_profile(ColumnIndex::new(column.id.index())))
             .collect::<Vec<_>>();
         crate::table::execute_local_view_transform_with_profiles(
             base,
@@ -220,12 +218,12 @@ impl TableView {
             query,
             &|column| {
                 numeric_profiles
-                    .get(column.ordinal as usize)
+                    .get(column.index())
                     .copied()
                     .unwrap_or_default()
             },
             &|column, value| {
-                let index = column.ordinal as usize;
+                let index = column.index();
                 let metadata = self.column_display.get(index).copied().unwrap_or_default();
                 let raw = value.display();
                 if metadata.format == DisplayFormatMetadata::Plain {

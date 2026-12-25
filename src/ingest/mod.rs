@@ -88,6 +88,8 @@ pub enum IngestError {
     Csv(#[from] csv::Error),
 }
 
+/// # Errors
+/// Returns an error if the requested encoding is unknown or decoding fails.
 pub fn decode_input(bytes: &[u8], requested: Option<&str>) -> Result<DecodedInput, IngestError> {
     if let Some(label) = requested {
         return decode_with_label(bytes, label);
@@ -140,8 +142,7 @@ fn encoding_label_from_locale(locale: &str) -> Option<String> {
     }
     let candidate = locale
         .split_once('.')
-        .map(|(_, encoding)| encoding)
-        .unwrap_or(locale)
+        .map_or(locale, |(_, encoding)| encoding)
         .split('@')
         .next()
         .unwrap_or_default()
@@ -197,8 +198,11 @@ fn decode_with_encoding(bytes: &[u8], encoding: &'static Encoding) -> (Cow<'stat
         return (text.into_owned().into(), had_errors);
     }
 
-    if encoding == UTF_16LE && bytes.starts_with(&[0xFE, 0xFF]) {
-        let (text, had_errors) = UTF_16BE.decode_without_bom_handling(&bytes[2..]);
+    if let Some(body) = bytes
+        .strip_prefix(&[0xFE, 0xFF])
+        .filter(|_| encoding == UTF_16LE)
+    {
+        let (text, had_errors) = UTF_16BE.decode_without_bom_handling(body);
         return (text.into_owned().into(), had_errors);
     }
 
@@ -212,9 +216,14 @@ fn decode_cp720(bytes: &[u8]) -> String {
 
 fn cp720_char(byte: u8) -> char {
     if byte < 0x80 {
-        return byte as char;
+        return char::from(byte);
     }
-    CP720_HIGH[(byte - 0x80) as usize]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "Masking to seven bits gives an index in the 128-entry high-byte table."
+    )]
+    let ch = CP720_HIGH[usize::from(byte & 0x7f)];
+    ch
 }
 
 const CP720_HIGH: [char; 128] = [
@@ -228,11 +237,15 @@ const CP720_HIGH: [char; 128] = [
     '√', 'ⁿ', '²', '■', '\u{00A0}',
 ];
 
+/// # Errors
+/// Returns an error if decoding or parsing a record fails.
 pub fn parse_rows(bytes: &[u8], options: &ParseOptions) -> Result<Vec<Vec<String>>, IngestError> {
     let decoded = decode_input(bytes, options.encoding.as_deref())?;
     parse_decoded_rows(&decoded.text, options)
 }
 
+/// # Errors
+/// Returns an error if a record cannot be parsed with these options.
 pub fn parse_decoded_rows(
     text: &str,
     options: &ParseOptions,
@@ -266,6 +279,7 @@ pub fn parse_decoded_rows(
     Ok(pad_rows(rows))
 }
 
+#[must_use]
 pub fn sniff_delimiter(text: &str) -> Option<u8> {
     let candidates = *b",\t;| ";
     let sample: Vec<&str> = text
@@ -287,15 +301,12 @@ pub fn sniff_delimiter(text: &str) -> Option<u8> {
 fn score_delimiter(lines: &[&str], delimiter: u8) -> Option<usize> {
     let counts: Vec<usize> = lines
         .iter()
-        .map(|line| count_fields(line, delimiter as char))
+        .map(|line| count_fields(line, char::from(delimiter)))
         .filter(|count| *count > 1)
         .collect();
-    if counts.is_empty() {
-        return None;
-    }
-    let first = counts[0];
+    let first = *counts.first()?;
     let consistent = counts.iter().filter(|count| **count == first).count();
-    Some((consistent * 100) + first)
+    consistent.checked_mul(100)?.checked_add(first)
 }
 
 fn count_fields(line: &str, delimiter: char) -> usize {
@@ -312,13 +323,20 @@ fn count_fields(line: &str, delimiter: char) -> usize {
                 quote
             };
         } else if ch == delimiter && quote.is_none() {
-            fields += 1;
+            #[expect(
+                clippy::arithmetic_side_effects,
+                reason = "One field plus at most line.len() delimiters fits in usize because strings are bounded by isize::MAX."
+            )]
+            {
+                fields += 1;
+            }
         }
         previous = ch;
     }
     fields
 }
 
+#[must_use]
 pub fn normalize_space_delimited(text: &str) -> String {
     text.lines()
         .enumerate()

@@ -98,6 +98,8 @@ pub struct SelectedShapeResolution {
     pub warning: Option<String>,
 }
 
+/// # Errors
+/// Returns an error if the selected value cannot be represented in the requested object mode.
 pub fn resolve_selected_shape(
     selected: SelectedValueShape,
     requested: ObjectMode,
@@ -220,6 +222,7 @@ pub struct StructuredPath {
 }
 
 impl StructuredPath {
+    #[must_use]
     pub fn root() -> Self {
         Self {
             encoded: String::new(),
@@ -227,14 +230,17 @@ impl StructuredPath {
         }
     }
 
+    #[must_use]
     pub fn as_str(&self) -> &str {
         &self.encoded
     }
 
+    #[must_use]
     pub fn segments(&self) -> &[String] {
         &self.segments
     }
 
+    #[must_use]
     pub fn encode_segment(segment: &str) -> String {
         segment.replace('~', "~0").replace('/', "~1")
     }
@@ -247,10 +253,9 @@ impl FromStr for StructuredPath {
         if value.is_empty() {
             return Ok(Self::root());
         }
-        if !value.starts_with('/') {
-            return Err(SourceOptionError::InvalidJsonPointer(value.to_owned()));
-        }
-        let segments = value[1..]
+        let segments = value
+            .strip_prefix('/')
+            .ok_or_else(|| SourceOptionError::InvalidJsonPointer(value.to_owned()))?
             .split('/')
             .map(|segment| decode_pointer_segment(segment, value))
             .collect::<Result<Vec<_>, _>>()?;
@@ -347,6 +352,7 @@ pub struct SourceOptionOverrides {
 }
 
 impl OpenOptions {
+    #[must_use]
     pub fn merge(
         defaults: Self,
         saved: &SourceOptionOverrides,
@@ -405,6 +411,8 @@ impl OpenOptions {
             || self.delimited.quote_char != b'"'
     }
 
+    /// # Errors
+    /// Returns an error if the selected input format and source options are incompatible.
     pub fn validate(&self) -> Result<(), SourceOptionError> {
         if self.format == InputFormat::Delimited && self.json_path.is_some() {
             return Err(SourceOptionError::JsonPathRequiresStructuredFormat);

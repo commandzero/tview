@@ -12,6 +12,7 @@ pub enum Direction {
     Backward,
 }
 
+#[must_use]
 pub fn skip_to_change(
     rows: &[Vec<String>],
     start: Position,

@@ -1,3 +1,4 @@
+#![cfg(test)]
 #![cfg(unix)]
 // PTY process setup and signal delivery require libc; production code stays denied.
 #![allow(unsafe_code)]
@@ -370,12 +371,14 @@ mod elasticrc_contexts {
         }
 
         fn wait_for(&self, reason: &str, mut predicate: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(8);
+            let deadline = Instant::now()
+                .checked_add(Duration::from_secs(8))
+                .expect("short PTY timeout");
             while !predicate() {
                 if self
                     .reader
                     .as_ref()
-                    .is_some_and(|reader| reader.is_finished())
+                    .is_some_and(std::thread::JoinHandle::is_finished)
                 {
                     // Recheck after EOF: the reader may have appended the
                     // awaited final frame between the first check and EOF.
@@ -398,7 +401,9 @@ mod elasticrc_contexts {
         }
 
         fn finish(mut self) -> Output {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now()
+                .checked_add(Duration::from_secs(10))
+                .expect("short PTY timeout");
             let status = loop {
                 if let Some(status) = self.child.try_wait().unwrap() {
                     break status;
@@ -1127,52 +1132,7 @@ mod elasticrc_contexts {
         assert_eq!(std::fs::read_to_string(views).unwrap(), "not a directory");
     }
 
-    #[test]
-    fn suffixed_context_native_query_replacement_survives_reload_and_redacts_success_warnings() {
-        let _guard = PTY_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let fixture = Fixture::new();
-        let counter = fixture.root.path().join("suffix-resolver-counter");
-        let resolver = fixture.resolver(
-            "suffix-resolver",
-            &format!(
-                "printf 'run\\n' >> {}\nprintf resolved-warning-secret-sentinel",
-                shell_quote(&counter)
-            ),
-        );
-        let server = Server::start(vec![
-            Response::ok(MAPPING),
-            Response::ok(FIELD_CAPS),
-            Response::ok(
-                r#"{"columns":[{"name":"message","type":"keyword"}],"values":[["context-row"]],"is_partial":true,"warnings":["resolved-warning-secret-sentinel"]}"#,
-            ),
-            Response::ok(
-                r#"{"columns":[{"name":"message","type":"keyword"}],"values":[["native-replacement-row"]]}"#,
-            ),
-            Response::ok(
-                r#"{"columns":[{"name":"message","type":"keyword"}],"values":[["native-reloaded-row"]]}"#,
-            ),
-        ]);
-        let changed = Server::start(vec![]);
-        fixture.write(
-            "production",
-            json!({"production": service(server.endpoint(), Some(json!({"api_key": resolver})))}),
-        );
-        let destination = fixture.root.path().join("output");
-        let mut terminal = Terminal::start(&command(
-            &fixture,
-            ".production.es://logs-a -o table",
-            Some(&destination),
-        ));
-        terminal.wait_for("suffix result", || terminal.contains("context-row"));
-        terminal.show_query();
-        fixture.write("production", json!({"production": service(changed.endpoint(), Some(json!({"api_key": "changed-secret-sentinel"})))}));
-        let initial = request_query(&server.requests()[2]);
-        let base = initial
-            .strip_suffix("\n| LIMIT 1001")
-            .expect("initial bounded ES|QL");
-        let replacement = "FROM replacement-logs | KEEP message";
+    fn replace_native_query(terminal: &mut Terminal, base: &str, replacement: &str) {
         terminal.open_modal(b"u", "Source Configuration");
         terminal.send(b"q");
         terminal.wait_for("native query editor", || {
@@ -1193,6 +1153,59 @@ mod elasticrc_contexts {
         terminal.wait_for("native query replacement rows", || {
             terminal.contains("native-replacement-row")
         });
+    }
+
+    fn native_replacement_server() -> Server {
+        Server::start(vec![
+            Response::ok(MAPPING),
+            Response::ok(FIELD_CAPS),
+            Response::ok(
+                r#"{"columns":[{"name":"message","type":"keyword"}],"values":[["context-row"]],"is_partial":true,"warnings":["resolved-warning-secret-sentinel"]}"#,
+            ),
+            Response::ok(
+                r#"{"columns":[{"name":"message","type":"keyword"}],"values":[["native-replacement-row"]]}"#,
+            ),
+            Response::ok(
+                r#"{"columns":[{"name":"message","type":"keyword"}],"values":[["native-reloaded-row"]]}"#,
+            ),
+        ])
+    }
+
+    #[test]
+    fn suffixed_context_native_query_replacement_survives_reload_and_redacts_success_warnings() {
+        let _guard = PTY_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = Fixture::new();
+        let counter = fixture.root.path().join("suffix-resolver-counter");
+        let resolver = fixture.resolver(
+            "suffix-resolver",
+            &format!(
+                "printf 'run\\n' >> {}\nprintf resolved-warning-secret-sentinel",
+                shell_quote(&counter)
+            ),
+        );
+        let server = native_replacement_server();
+        let changed = Server::start(vec![]);
+        fixture.write(
+            "production",
+            json!({"production": service(server.endpoint(), Some(json!({"api_key": resolver})))}),
+        );
+        let destination = fixture.root.path().join("output");
+        let mut terminal = Terminal::start(&command(
+            &fixture,
+            ".production.es://logs-a -o table",
+            Some(&destination),
+        ));
+        terminal.wait_for("suffix result", || terminal.contains("context-row"));
+        terminal.show_query();
+        fixture.write("production", json!({"production": service(changed.endpoint(), Some(json!({"api_key": "changed-secret-sentinel"})))}));
+        let initial = request_query(&server.requests()[2]);
+        let base = initial
+            .strip_suffix("\n| LIMIT 1001")
+            .expect("initial bounded ES|QL");
+        let replacement = "FROM replacement-logs | KEEP message";
+        replace_native_query(&mut terminal, base, replacement);
         terminal.send(b"r");
         terminal.wait_for("reloaded native query rows", || {
             terminal.contains("native-reloaded-row")

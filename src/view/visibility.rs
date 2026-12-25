@@ -42,7 +42,9 @@ impl TableView {
     pub fn hide_columns_right(&mut self, count: usize) {
         let count = count.max(1);
         let current = self.cursor.column;
-        let to_hide = (current + 1..=current.saturating_add(count))
+        let to_hide = (current..self.column_count())
+            .skip(1)
+            .take(count)
             .filter_map(|column| self.source_column_for_visible(column))
             .collect::<Vec<_>>();
         for source_column in to_hide {
@@ -71,7 +73,10 @@ impl TableView {
         let Some(current_source) = self.source_column_for_visible(self.cursor.column) else {
             return;
         };
-        for (shown, source_column) in (current_source + 1..self.source_column_count()).enumerate() {
+        for (shown, source_column) in (current_source..self.source_column_count())
+            .skip(1)
+            .enumerate()
+        {
             if shown >= count.max(1) || !self.hidden_columns.contains(&source_column) {
                 break;
             }
@@ -88,7 +93,7 @@ impl TableView {
         let previous_source = column
             .checked_sub(1)
             .and_then(|previous| visible_columns.get(previous).copied());
-        let start = previous_source.map_or(0, |previous| previous + 1);
+        let start = previous_source.map_or(0, |previous| previous.saturating_add(1));
         (start..source_column).any(|source_column| self.hidden_columns.contains(&source_column))
     }
 
@@ -96,7 +101,8 @@ impl TableView {
         let Some(last_visible) = self.visible_source_columns().last().copied() else {
             return false;
         };
-        (last_visible + 1..self.source_column_count())
+        (last_visible..self.source_column_count())
+            .skip(1)
             .any(|source_column| self.hidden_columns.contains(&source_column))
     }
 

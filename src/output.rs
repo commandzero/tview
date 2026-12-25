@@ -27,6 +27,7 @@ pub enum ExecutionMode {
     Batch(OutputFormat),
 }
 
+#[must_use]
 pub fn resolve_execution_mode(
     interactive: bool,
     output: Option<OutputFormat>,
@@ -78,6 +79,8 @@ pub struct PreparedOutput {
 pub trait OutputAdapter {
     fn requirements(&self) -> OutputRequirements;
     fn supports_color(&self) -> bool;
+    /// # Errors
+    /// Returns an error if serialization or writing to the destination fails.
     fn write(
         &self,
         prepared: &PreparedOutput,
@@ -228,6 +231,8 @@ impl OutputAdapter for JsonAdapter {
 }
 
 /// Reject unsupported adapter capabilities before opening a source.
+/// # Errors
+/// Returns an error if the format does not support the requested color mode.
 pub fn requirements(
     format: OutputFormat,
     color: ColorOutput,
@@ -242,6 +247,8 @@ pub fn requirements(
 }
 
 /// Serializers receive only the owned presentation supplied by projection.
+/// # Errors
+/// Returns an error if serialization or writing to the destination fails.
 pub fn write_prepared(
     format: OutputFormat,
     color: ColorOutput,
@@ -273,6 +280,8 @@ pub fn write_prepared(
     }
 }
 
+/// # Errors
+/// Returns an error if serialization or writing to standard output fails.
 pub fn write_prepared_to_stdout(
     format: OutputFormat,
     color: ColorOutput,
@@ -316,8 +325,9 @@ fn write_line(
         cells
             .iter()
             .take(columns.len())
-            .rposition(|cell| !cell.text.trim_end_matches(' ').is_empty())
-            .map_or(0, |last| last + 1)
+            .rev()
+            .skip_while(|cell| cell.text.trim_end_matches(' ').is_empty())
+            .count()
     } else {
         columns.len()
     };
@@ -325,16 +335,13 @@ fn write_line(
         if index > 0 {
             write_spaces(writer, gap)?;
         }
-        let (cell, style) = cells
-            .get(index)
-            .map(|cell| {
-                (
-                    cell.text.as_str(),
-                    cell.foreground.map_or(base_style, |fg| base_style.fg(fg)),
-                )
-            })
-            .unwrap_or(("", Style::default()));
-        let is_last = index + 1 == count;
+        let (cell, style) = cells.get(index).map_or(("", Style::default()), |cell| {
+            (
+                cell.text.as_str(),
+                cell.foreground.map_or(base_style, |fg| base_style.fg(fg)),
+            )
+        });
+        let is_last = count.checked_sub(1) == Some(index);
         let text = align_cell(cell, column.width, column.alignment, is_last);
         let text = if is_last && trim_trailing {
             text.trim_end_matches(' ')
@@ -343,12 +350,12 @@ fn write_line(
         };
         if color == ColorOutput::Always {
             let ansi = ansi_start(style);
-            if !ansi.is_empty() {
+            if ansi.is_empty() {
+                writer.write_all(text.as_bytes())?;
+            } else {
                 writer.write_all(ansi.as_bytes())?;
                 writer.write_all(text.as_bytes())?;
                 writer.write_all(b"\x1b[0m")?;
-            } else {
-                writer.write_all(text.as_bytes())?;
             }
         } else {
             writer.write_all(text.as_bytes())?;
@@ -357,16 +364,16 @@ fn write_line(
     writer.write_all(b"\n")
 }
 
-fn write_spaces(writer: &mut dyn Write, mut count: usize) -> io::Result<()> {
-    const SPACES: [u8; 64] = [b' '; 64];
-    while count > 0 {
-        let chunk = count.min(SPACES.len());
-        writer.write_all(&SPACES[..chunk])?;
-        count -= chunk;
+fn write_spaces(writer: &mut dyn Write, count: usize) -> io::Result<()> {
+    const CHUNK: usize = 64;
+    const SPACES: [u8; CHUNK] = [b' '; CHUNK];
+    for _ in 0..count / CHUNK {
+        writer.write_all(&SPACES)?;
     }
-    Ok(())
+    writer.write_all(SPACES.split_at(count % CHUNK).0)
 }
 
+#[must_use]
 pub fn normalize_controls(value: &str) -> String {
     let mut normalized = String::with_capacity(value.len());
     for ch in value.chars() {
@@ -375,7 +382,10 @@ pub fn normalize_controls(value: &str) -> String {
             '\r' => normalized.push_str("\\r"),
             '\t' => normalized.push_str("\\t"),
             '\u{1b}' => normalized.push_str("\\e"),
-            ch if ch.is_control() => normalized.push_str(&format!("\\u{{{:04X}}}", ch as u32)),
+            ch if ch.is_control() => crate::append_format(
+                &mut normalized,
+                format_args!("\\u{{{:04X}}}", u32::from(ch)),
+            ),
             ch => normalized.push(ch),
         }
     }
@@ -468,7 +478,12 @@ fn ansi_color(color: Color, background: bool) -> String {
         }
         Color::Indexed(index) => return format!("{};5;{index}", if background { 48 } else { 38 }),
     };
-    (named + if background { 10 } else { 0 }).to_string()
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "Named ANSI foreground codes are at most 97 and background adds 10."
+    )]
+    let code = named + if background { 10 } else { 0 };
+    code.to_string()
 }
 
 #[cfg(test)]

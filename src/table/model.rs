@@ -3,6 +3,33 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ingest::StructuredPath;
 
+#[expect(
+    clippy::as_conversions,
+    reason = "All supported Rust targets have at most 64-bit pointers, so row indices and byte counts fit in u64."
+)]
+pub(crate) fn size_u64(value: usize) -> u64 {
+    value as u64
+}
+
+pub(crate) fn one_based(index: usize) -> u128 {
+    u128::from(size_u64(index)) + 1
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "Mixed numeric comparisons and profiles use the same nearest representable f64 as parsed decimal cells."
+)]
+pub(crate) fn numeric_float(value: i64) -> f64 {
+    value as f64
+}
+
+pub(crate) fn next_row_index(index: usize) -> anyhow::Result<usize> {
+    index
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("row index overflow"))
+}
+
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -38,6 +65,16 @@ pub struct ColumnId {
     pub ordinal: u32,
 }
 
+impl ColumnId {
+    #[expect(
+        clippy::as_conversions,
+        reason = "The supported desktop targets all have at least 32-bit pointers."
+    )]
+    pub(crate) fn index(self) -> usize {
+        self.ordinal as usize
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum CellValue {
     Null,
@@ -50,6 +87,7 @@ pub enum CellValue {
 }
 
 impl CellValue {
+    #[must_use]
     pub fn display(&self) -> Cow<'_, str> {
         match self {
             Self::Null => Cow::Borrowed(""),
@@ -61,6 +99,7 @@ impl CellValue {
         }
     }
 
+    #[must_use]
     pub fn logical_type(&self) -> LogicalType {
         match self {
             Self::Null => LogicalType::Null,
@@ -81,6 +120,7 @@ pub struct Row {
 }
 
 impl Row {
+    #[must_use]
     pub fn new(id: RowId, cells: Vec<CellValue>) -> Self {
         Self { id, cells }
     }
@@ -89,12 +129,13 @@ impl Row {
         Self::new(
             RowId {
                 generation,
-                ordinal: ordinal as u64,
+                ordinal: crate::table::size_u64(ordinal),
             },
             cells.into_iter().map(CellValue::Text).collect(),
         )
     }
 
+    #[must_use]
     pub fn display_cells(&self) -> Vec<String> {
         self.cells
             .iter()
@@ -118,8 +159,9 @@ pub enum LogicalType {
 }
 
 impl LogicalType {
+    #[must_use]
     pub fn widen(self, next: Self) -> Self {
-        use LogicalType::*;
+        use LogicalType::{Float, Integer, Mixed, Null, Unknown};
         match (self, next) {
             (Unknown | Null, value) | (value, Unknown | Null) => value,
             (Integer, Float) | (Float, Integer) => Float,
@@ -152,6 +194,7 @@ pub enum ColumnSourceIdentity {
 }
 
 impl ColumnSourceIdentity {
+    #[must_use]
     pub fn canonical_key(&self) -> Option<&str> {
         match self {
             Self::StructuredPath(path) => Some(path.as_str()),
@@ -191,6 +234,7 @@ pub struct SchemaDelta {
 }
 
 impl SchemaDelta {
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.added_columns.is_empty() && self.widened_types.is_empty() && !self.completed
     }
@@ -242,7 +286,9 @@ impl TableDefinition {
                 if matches == 1 {
                     Some(name.clone())
                 } else {
-                    let occurrence = self.columns[..=index]
+                    let occurrence = self
+                        .columns
+                        .get(..=index)?
                         .iter()
                         .filter(|candidate| {
                             matches!(
@@ -264,11 +310,13 @@ impl TableDefinition {
         }
     }
 
+    /// # Errors
+    /// Returns an error if the delta references incompatible columns or a different generation.
     pub fn apply_delta(&mut self, delta: SchemaDelta) -> anyhow::Result<()> {
         for (offset, column) in delta.added_columns.iter().enumerate() {
             let expected_ordinal = self.columns.len().saturating_add(offset);
             if column.id.generation != self.generation
-                || column.id.ordinal as usize != expected_ordinal
+                || column.id.index() != expected_ordinal
                 || self.columns.iter().any(|current| current.id == column.id)
             {
                 anyhow::bail!("schema delta is not append-only for the active generation");
@@ -344,7 +392,7 @@ mod tests {
                 generation,
                 ordinal,
             },
-            source_identity: ColumnSourceIdentity::Positional(ordinal as usize),
+            source_identity: ColumnSourceIdentity::Positional(usize::try_from(ordinal).unwrap()),
             display_name: format!("c{ordinal}"),
             source_declared_type: None,
             source_type: LogicalType::Text,

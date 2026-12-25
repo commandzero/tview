@@ -29,10 +29,10 @@ impl App {
             }
             KeyCode::Tab => modal.next_group(),
             KeyCode::BackTab => modal.previous_group(),
-            KeyCode::Up | KeyCode::Left | KeyCode::Char('k') | KeyCode::Char('h') => {
+            KeyCode::Up | KeyCode::Left | KeyCode::Char('k' | 'h') => {
                 modal.previous_option();
             }
-            KeyCode::Down | KeyCode::Right | KeyCode::Char('j') | KeyCode::Char('l') => {
+            KeyCode::Down | KeyCode::Right | KeyCode::Char('j' | 'l') => {
                 modal.next_option();
             }
             _ => {}
@@ -87,7 +87,7 @@ pub(super) struct ColumnInfoModal {
     pub(super) source_column: usize,
     pub(super) filter_details: Vec<String>,
     pub(super) filter_indicator: Option<&'static str>,
-    pub(super) active_group: usize,
+    active_group: ColumnInfoGroup,
     pub(super) visibility: usize,
     pub(super) alignment: usize,
     pub(super) column_type: usize,
@@ -117,7 +117,7 @@ impl ColumnInfoModal {
                     .collect()
             },
             filter_indicator,
-            active_group: 0,
+            active_group: ColumnInfoGroup::Visibility,
             visibility: usize::from(!info.visible),
             alignment: match info.alignment {
                 None => 0,
@@ -146,8 +146,8 @@ impl ColumnInfoModal {
             summary: format!(
                 "{}  visible:{} source:{}  nulls:{:?}{}{}{}{}",
                 self.column_name,
-                self.visible_column + 1,
-                self.source_column + 1,
+                crate::table::one_based(self.visible_column),
+                crate::table::one_based(self.source_column),
                 self.nulls,
                 self.canonical_source
                     .as_ref()
@@ -184,27 +184,35 @@ impl ColumnInfoModal {
     }
 
     fn next_group(&mut self) {
-        self.active_group = (self.active_group + 1) % ColumnInfoGroup::TAB_ORDER.len();
+        self.focus_next_group(ColumnInfoGroup::TAB_ORDER.into_iter());
     }
 
     fn previous_group(&mut self) {
-        self.active_group = self
-            .active_group
-            .checked_sub(1)
-            .unwrap_or(ColumnInfoGroup::TAB_ORDER.len() - 1);
+        self.focus_next_group(ColumnInfoGroup::TAB_ORDER.into_iter().rev());
+    }
+
+    fn focus_next_group(&mut self, order: impl Iterator<Item = ColumnInfoGroup> + Clone) {
+        let wrap = order.clone().take(1);
+        if let Some(next) = order
+            .chain(wrap)
+            .skip_while(|group| *group != self.active_group)
+            .nth(1)
+        {
+            self.active_group = next;
+        }
     }
 
     fn next_option(&mut self) {
-        self.move_option(|index, count| (index + 1) % count);
+        self.move_option(|index, count| index.checked_add(1).filter(|&i| i < count).unwrap_or(0));
     }
 
     fn previous_option(&mut self) {
-        self.move_option(|index, count| index.checked_sub(1).unwrap_or(count - 1));
+        self.move_option(|index, count| index.checked_sub(1).unwrap_or(count.saturating_sub(1)));
     }
 
     fn move_option(&mut self, advance: impl Fn(usize, usize) -> usize) {
         let group = self.active_group();
-        let options = self.option_count(group);
+        let options = self.option_labels(group).len();
         let mut index = self.selected_index(group);
         for _ in 0..options {
             index = advance(index, options);
@@ -216,7 +224,7 @@ impl ColumnInfoModal {
     }
 
     fn active_group(&self) -> ColumnInfoGroup {
-        ColumnInfoGroup::TAB_ORDER[self.active_group]
+        self.active_group
     }
 
     fn selected_index(&self, group: ColumnInfoGroup) -> usize {
@@ -246,14 +254,25 @@ impl ColumnInfoModal {
         }
     }
 
-    fn option_count(&self, group: ColumnInfoGroup) -> usize {
+    fn option_labels(&self, group: ColumnInfoGroup) -> &'static [&'static str] {
         match group {
-            ColumnInfoGroup::Visibility => 2,
-            ColumnInfoGroup::Align => 3,
-            ColumnInfoGroup::Type => 7,
-            ColumnInfoGroup::Format => 7,
-            ColumnInfoGroup::Sort => 3,
-            ColumnInfoGroup::Filters => usize::from(self.filter_indicator.is_some()) + 1,
+            ColumnInfoGroup::Visibility => &["visible", "hidden"],
+            ColumnInfoGroup::Align => &["auto", "left", "right"],
+            ColumnInfoGroup::Type => &[
+                "text", "date", "ip", "float", "integer", "semver", "boolean",
+            ],
+            ColumnInfoGroup::Format => &[
+                "plain",
+                "locale",
+                "uppercase",
+                "lowercase",
+                "char",
+                "bit",
+                "word",
+            ],
+            ColumnInfoGroup::Sort => &["none", "▲ ascending", "▼ descending"],
+            ColumnInfoGroup::Filters if self.filter_indicator.is_some() => &["keep", "clear"],
+            ColumnInfoGroup::Filters => &["keep"],
         }
     }
 
@@ -269,42 +288,18 @@ impl ColumnInfoModal {
         if group == ColumnInfoGroup::Filters && self.filter_indicator.is_none() {
             return Vec::new();
         }
-        (0..self.option_count(group))
-            .map(|idx| ui::ColumnInfoOption {
-                label: self.option_label(group, idx),
+        self.option_labels(group)
+            .iter()
+            .enumerate()
+            .map(|(idx, &label)| ui::ColumnInfoOption {
+                label: match (group, self.filter_indicator) {
+                    (ColumnInfoGroup::Filters, Some(indicator)) => format!("{label} {indicator}"),
+                    _ => label.to_owned(),
+                },
                 selected: idx == self.selected_index(group),
                 enabled: self.option_enabled(group, idx),
             })
             .collect()
-    }
-
-    fn option_label(&self, group: ColumnInfoGroup, index: usize) -> String {
-        match group {
-            ColumnInfoGroup::Visibility => ["visible", "hidden"][index].to_owned(),
-            ColumnInfoGroup::Align => ["auto", "left", "right"][index].to_owned(),
-            ColumnInfoGroup::Type => [
-                "text", "date", "ip", "float", "integer", "semver", "boolean",
-            ][index]
-                .to_owned(),
-            ColumnInfoGroup::Format => [
-                "plain",
-                "locale",
-                "uppercase",
-                "lowercase",
-                "char",
-                "bit",
-                "word",
-            ][index]
-                .to_owned(),
-            ColumnInfoGroup::Sort => ["none", "▲ ascending", "▼ descending"][index].to_owned(),
-            ColumnInfoGroup::Filters => {
-                let indicator = self.filter_indicator.unwrap_or(" ");
-                match index {
-                    0 => format!("keep {indicator}"),
-                    _ => format!("clear {indicator}"),
-                }
-            }
-        }
     }
 
     fn to_update(&self) -> view::ColumnInfoUpdate {
@@ -357,16 +352,20 @@ fn format_valid_for_type(column_type: usize, format: usize) -> bool {
 }
 
 const COLUMN_TYPES: [view::ColumnTypeChoice; 7] = {
-    use view::ColumnTypeChoice::*;
+    use view::ColumnTypeChoice::{Boolean, Date, Float, Integer, Ip, SemVer, Text};
     [Text, Date, Ip, Float, Integer, SemVer, Boolean]
 };
 
 const COLUMN_FORMATS: [view::ColumnFormatChoice; 7] = {
-    use view::ColumnFormatChoice::*;
+    use view::ColumnFormatChoice::{Bit, Char, Locale, Lowercase, Plain, Uppercase, Word};
     [Plain, Locale, Uppercase, Lowercase, Char, Bit, Word]
 };
 
-fn option_index<T: PartialEq>(options: &[T], choice: T) -> usize {
+#[expect(
+    clippy::expect_used,
+    reason = "COLUMN_TYPES and COLUMN_FORMATS list every variant of their respective enums in display order."
+)]
+fn option_index<T: PartialEq + Copy>(options: &[T], choice: T) -> usize {
     options
         .iter()
         .position(|option| *option == choice)

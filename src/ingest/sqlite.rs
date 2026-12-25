@@ -10,7 +10,7 @@ use crate::table::{
     RowVisitor, ScanDirection, ScanProgress, ScanRequest, SchemaDelta, SchemaState, SortDirection,
     SourceFilter, SourceFilterOperator, SourceFilterScope, SourceGeneration, SourceOperand,
     SourceOperationCapabilities, SourceQuery, SourceQueryExecution, SourceSort, StableRowIdentity,
-    TableDefinition, TableStore, TypeOrigin, TypeWidening, DEFAULT_SQLITE_SOURCE_LIMIT,
+    TableDefinition, TableStore, TypeOrigin, TypeWidening,
 };
 
 use super::adapter::{
@@ -205,7 +205,10 @@ impl SqliteSession {
                 anyhow::Error::from(error)
             }
         })?;
-        if !sql_tail_is_empty(&sql[statement.tail_offset()..]) {
+        if !sql
+            .get(statement.tail_offset()..)
+            .is_some_and(sql_tail_is_empty)
+        {
             anyhow::bail!("native SQLite query must contain exactly one statement");
         }
         if !statement.get_program().is_readonly() {
@@ -306,7 +309,10 @@ impl SqliteSession {
         let rows = self.query_values(&pragma, Vec::new())?;
         let mut columns = Vec::new();
         for row in rows {
-            let ordinal = value_i64(row.first()).unwrap_or(columns.len() as i64) as usize;
+            let ordinal = value_i64(row.first())
+                .map(usize::try_from)
+                .transpose()?
+                .unwrap_or(columns.len());
             let name = row
                 .get(1)
                 .and_then(value_text)
@@ -317,7 +323,7 @@ impl SqliteSession {
                 .and_then(value_text)
                 .filter(|value| !value.is_empty())
                 .map(ToOwned::to_owned);
-            let primary_key_order = value_i64(row.get(5)).unwrap_or_default() as usize;
+            let primary_key_order = usize::try_from(value_i64(row.get(5)).unwrap_or_default())?;
             columns.push(SqliteColumn {
                 ordinal,
                 name,
@@ -345,7 +351,9 @@ impl SqliteSession {
         let mut statement = self.connection.prepare(sql)?;
         for (index, value) in params.into_iter().enumerate() {
             statement.bind_at(
-                NonZeroUsize::new(index + 1).expect("parameter indices are one-based"),
+                NonZeroUsize::MIN
+                    .checked_add(index)
+                    .ok_or_else(|| anyhow::anyhow!("parameter index overflow"))?,
                 value,
             )?;
         }
@@ -365,7 +373,7 @@ fn sql_tail_is_empty(mut tail: &str) -> bool {
             return true;
         }
         if let Some(rest) = tail.strip_prefix("--") {
-            tail = rest.split_once('\n').map(|(_, rest)| rest).unwrap_or("");
+            tail = rest.split_once('\n').map_or("", |(_, rest)| rest);
             continue;
         }
         if let Some(rest) = tail.strip_prefix("/*") {
@@ -383,124 +391,48 @@ fn remove_trailing_statement_terminator(sql: &str) -> String {
     #[derive(Clone, Copy)]
     enum State {
         Sql,
-        SingleQuote,
-        DoubleQuote,
-        Backtick,
+        Quoted(u8),
         Bracket,
         LineComment,
         BlockComment,
     }
 
-    let bytes = sql.as_bytes();
+    let mut bytes = sql.bytes().enumerate().peekable();
     let mut state = State::Sql;
-    let mut index = 0;
-    let mut last_significant = None;
-    while index < bytes.len() {
+    let mut terminator = None;
+    while let Some((index, byte)) = bytes.next() {
+        let mut consume = |expected| bytes.next_if(|&(_, next)| next == expected).is_some();
         match state {
-            State::Sql => match bytes[index] {
-                byte if byte.is_ascii_whitespace() => index += 1,
-                b'\'' => {
-                    last_significant = Some(index);
-                    state = State::SingleQuote;
-                    index += 1;
-                }
-                b'"' => {
-                    last_significant = Some(index);
-                    state = State::DoubleQuote;
-                    index += 1;
-                }
-                b'`' => {
-                    last_significant = Some(index);
-                    state = State::Backtick;
-                    index += 1;
-                }
-                b'[' => {
-                    last_significant = Some(index);
-                    state = State::Bracket;
-                    index += 1;
-                }
-                b'-' if bytes.get(index + 1) == Some(&b'-') => {
-                    state = State::LineComment;
-                    index += 2;
-                }
-                b'/' if bytes.get(index + 1) == Some(&b'*') => {
-                    state = State::BlockComment;
-                    index += 2;
-                }
+            State::Sql => match byte {
+                b'-' if consume(b'-') => state = State::LineComment,
+                b'/' if consume(b'*') => state = State::BlockComment,
+                byte if byte.is_ascii_whitespace() => {}
                 _ => {
-                    last_significant = Some(index);
-                    index += 1;
+                    terminator = (byte == b';').then_some(index);
+                    state = match byte {
+                        b'\'' | b'"' | b'`' => State::Quoted(byte),
+                        b'[' => State::Bracket,
+                        _ => State::Sql,
+                    };
                 }
             },
-            State::SingleQuote => {
-                if bytes[index] == b'\'' {
-                    if bytes.get(index + 1) == Some(&b'\'') {
-                        index += 2;
-                    } else {
-                        last_significant = Some(index);
-                        state = State::Sql;
-                        index += 1;
-                    }
-                } else {
-                    index += 1;
-                }
+            State::Quoted(delimiter) if byte == delimiter && !consume(delimiter) => {
+                state = State::Sql;
             }
-            State::DoubleQuote => {
-                if bytes[index] == b'"' {
-                    if bytes.get(index + 1) == Some(&b'"') {
-                        index += 2;
-                    } else {
-                        last_significant = Some(index);
-                        state = State::Sql;
-                        index += 1;
-                    }
-                } else {
-                    index += 1;
-                }
-            }
-            State::Backtick => {
-                if bytes[index] == b'`' {
-                    if bytes.get(index + 1) == Some(&b'`') {
-                        index += 2;
-                    } else {
-                        last_significant = Some(index);
-                        state = State::Sql;
-                        index += 1;
-                    }
-                } else {
-                    index += 1;
-                }
-            }
-            State::Bracket => {
-                if bytes[index] == b']' {
-                    last_significant = Some(index);
-                    state = State::Sql;
-                }
-                index += 1;
-            }
-            State::LineComment => {
-                if bytes[index] == b'\n' {
-                    state = State::Sql;
-                }
-                index += 1;
-            }
-            State::BlockComment => {
-                if bytes[index] == b'*' && bytes.get(index + 1) == Some(&b'/') {
-                    state = State::Sql;
-                    index += 2;
-                } else {
-                    index += 1;
-                }
-            }
+            State::Bracket if byte == b']' => state = State::Sql,
+            State::LineComment if byte == b'\n' => state = State::Sql,
+            State::BlockComment if byte == b'*' && consume(b'/') => state = State::Sql,
+            _ => {}
         }
     }
 
-    let Some(terminator) = last_significant.filter(|index| bytes[*index] == b';') else {
+    let Some(index) = terminator else {
         return sql.trim().to_owned();
     };
-    format!("{}{}", &sql[..terminator], &sql[terminator + 1..])
-        .trim()
-        .to_owned()
+    let mut statement = sql.to_owned();
+    // The offset came from an ASCII semicolon in this string.
+    statement.remove(index);
+    statement.trim().to_owned()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -693,41 +625,41 @@ fn open_sqlite_relation(
     };
     let columns = source_columns
         .iter()
-        .map(|column| ColumnDefinition {
-            id: ColumnId {
-                generation,
-                ordinal: column.ordinal as u32,
-            },
-            source_identity: ColumnSourceIdentity::RelationColumn {
-                relation: relation.clone(),
-                ordinal: column.ordinal,
-                name: column.name.clone(),
-            },
-            display_name: column.name.clone(),
-            source_declared_type: column.declared_type.clone(),
-            source_type: declared_type_hint(column.declared_type.as_deref()),
-            type_origin: if is_view && column.declared_type.is_none() {
-                TypeOrigin::Inferred
-            } else {
-                TypeOrigin::Declared
-            },
+        .map(|column| {
+            Ok(ColumnDefinition {
+                id: ColumnId {
+                    generation,
+                    ordinal: u32::try_from(column.ordinal)?,
+                },
+                source_identity: ColumnSourceIdentity::RelationColumn {
+                    relation: relation.clone(),
+                    ordinal: column.ordinal,
+                    name: column.name.clone(),
+                },
+                display_name: column.name.clone(),
+                source_declared_type: column.declared_type.clone(),
+                source_type: declared_type_hint(column.declared_type.as_deref()),
+                type_origin: if is_view && column.declared_type.is_none() {
+                    TypeOrigin::Inferred
+                } else {
+                    TypeOrigin::Declared
+                },
+            })
         })
-        .collect::<Vec<_>>();
+        .collect::<anyhow::Result<Vec<_>>>()?;
     let definition = TableDefinition {
         generation,
         columns,
         schema_state: SchemaState::Complete,
         relation: crate::table::RelationMetadata {
             name: relation.clone(),
-            display_name: relation.clone(),
+            display_name: relation,
             header_visible: true,
         },
     };
     let mut query = SourceQuery::new(
         generation,
-        options.limit.unwrap_or_else(|| {
-            NonZeroUsize::new(DEFAULT_SQLITE_SOURCE_LIMIT).expect("non-zero default")
-        }),
+        options.limit.unwrap_or(crate::table::SQLITE_LIMIT),
     );
     query.filters = resolve_source_filters(&definition, &options.source_filters)?;
     query.order_by = resolve_source_sort(&definition, &options.source_sort)?;
@@ -751,9 +683,7 @@ fn open_sqlite_native_query(
     let generation = definition.generation;
     let mut query = SourceQuery::new(
         definition.generation,
-        options.limit.unwrap_or_else(|| {
-            NonZeroUsize::new(DEFAULT_SQLITE_SOURCE_LIMIT).expect("non-zero default")
-        }),
+        options.limit.unwrap_or(crate::table::SQLITE_LIMIT),
     );
     query.native_query = Some(native_query.to_owned());
     query.filters = resolve_source_filters(&definition, &options.source_filters)?;
@@ -785,26 +715,28 @@ fn native_query_definition(
         .columns
         .into_iter()
         .enumerate()
-        .map(|(ordinal, column)| ColumnDefinition {
-            id: ColumnId {
-                generation,
-                ordinal: ordinal as u32,
-            },
-            source_identity: ColumnSourceIdentity::RelationColumn {
-                relation: relation.clone(),
-                ordinal,
-                name: column.name.clone(),
-            },
-            display_name: column.name,
-            source_declared_type: column.declared_type.clone(),
-            source_type: declared_type_hint(column.declared_type.as_deref()),
-            type_origin: if column.declared_type.is_some() {
-                TypeOrigin::Declared
-            } else {
-                TypeOrigin::Inferred
-            },
+        .map(|(ordinal, column)| {
+            Ok(ColumnDefinition {
+                id: ColumnId {
+                    generation,
+                    ordinal: u32::try_from(ordinal)?,
+                },
+                source_identity: ColumnSourceIdentity::RelationColumn {
+                    relation: relation.clone(),
+                    ordinal,
+                    name: column.name.clone(),
+                },
+                display_name: column.name,
+                source_declared_type: column.declared_type.clone(),
+                source_type: declared_type_hint(column.declared_type.as_deref()),
+                type_origin: if column.declared_type.is_some() {
+                    TypeOrigin::Declared
+                } else {
+                    TypeOrigin::Inferred
+                },
+            })
         })
-        .collect();
+        .collect::<anyhow::Result<Vec<_>>>()?;
     Ok(TableDefinition {
         generation,
         columns,
@@ -823,7 +755,7 @@ fn remap_native_query(
     new: &TableDefinition,
 ) -> anyhow::Result<SourceQuery> {
     let mut remapped = SourceQuery::new(new.generation, query.limit);
-    remapped.native_query = query.native_query.clone();
+    remapped.native_query.clone_from(&query.native_query);
     remapped.filters = query
         .filters
         .iter()
@@ -833,7 +765,7 @@ fn remap_native_query(
             };
             let name = old
                 .columns
-                .get(old_id.ordinal as usize)
+                .get(old_id.index())
                 .ok_or_else(|| anyhow::anyhow!("native query filter column is stale"))?
                 .display_name
                 .clone();
@@ -850,7 +782,7 @@ fn remap_native_query(
         .map(|sort| {
             let name = old
                 .columns
-                .get(sort.column.ordinal as usize)
+                .get(sort.column.index())
                 .ok_or_else(|| anyhow::anyhow!("native query sort column is stale"))?
                 .display_name
                 .clone();
@@ -896,13 +828,13 @@ fn resolve_source_sort(
 }
 
 fn resolve_column(definition: &TableDefinition, name: &str) -> anyhow::Result<ColumnId> {
-    if let Some((index, _)) = definition
+    if let Some((_, column)) = definition
         .columns
         .iter()
         .enumerate()
         .find(|(index, _)| definition.canonical_column_key(*index).as_deref() == Some(name))
     {
-        return Ok(definition.columns[index].id);
+        return Ok(column.id);
     }
     let matches = definition
         .columns
@@ -948,10 +880,11 @@ fn identity_plan(schema: &TableSchema) -> SqliteIdentityPlan {
     ["rowid", "_rowid_", "oid"]
         .into_iter()
         .find(|candidate| !names.contains(*candidate))
-        .map(|expression| SqliteIdentityPlan::RowId {
-            expression: expression.to_owned(),
+        .map_or(SqliteIdentityPlan::Unavailable, |expression| {
+            SqliteIdentityPlan::RowId {
+                expression: expression.to_owned(),
+            }
         })
-        .unwrap_or(SqliteIdentityPlan::Unavailable)
 }
 
 fn declared_type_hint(declaration: Option<&str>) -> LogicalType {
@@ -1018,63 +951,74 @@ fn compile_sqlite_query(
             };
             let column = definition
                 .columns
-                .get(column_id.ordinal as usize)
+                .get(column_id.index())
                 .ok_or_else(|| anyhow::anyhow!("source filter column is unavailable"))?;
             let identifier = quote_identifier(source_column_name(column)?);
-            match filter.operator {
-                SourceFilterOperator::IsNull => {
-                    logical.push_str(&format!("{identifier} IS NULL"));
+            let mut parameter = || -> anyhow::Result<String> {
+                let operand = filter
+                    .operand
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("source filter operand is missing"))?;
+                parameters.push(operand);
+                Ok(format!("?{}", parameters.len()))
+            };
+            let expression = match filter.operator {
+                SourceFilterOperator::IsNull => format!("{identifier} IS NULL"),
+                SourceFilterOperator::IsNotNull => format!("{identifier} IS NOT NULL"),
+                SourceFilterOperator::Equal => format!("{identifier} = {}", parameter()?),
+                SourceFilterOperator::NotEqual => format!("{identifier} <> {}", parameter()?),
+                SourceFilterOperator::LessThan => format!("{identifier} < {}", parameter()?),
+                SourceFilterOperator::LessThanOrEqual => {
+                    format!("{identifier} <= {}", parameter()?)
                 }
-                SourceFilterOperator::IsNotNull => {
-                    logical.push_str(&format!("{identifier} IS NOT NULL"));
+                SourceFilterOperator::GreaterThan => format!("{identifier} > {}", parameter()?),
+                SourceFilterOperator::GreaterThanOrEqual => {
+                    format!("{identifier} >= {}", parameter()?)
                 }
-                operator => {
-                    let operand = filter
-                        .operand
-                        .clone()
-                        .ok_or_else(|| anyhow::anyhow!("source filter operand is missing"))?;
-                    parameters.push(operand);
-                    let parameter = format!("?{}", parameters.len());
-                    match operator {
-                        SourceFilterOperator::Equal => {
-                            logical.push_str(&format!("{identifier} = {parameter}"));
-                        }
-                        SourceFilterOperator::NotEqual => {
-                            logical.push_str(&format!("{identifier} <> {parameter}"));
-                        }
-                        SourceFilterOperator::LessThan => {
-                            logical.push_str(&format!("{identifier} < {parameter}"));
-                        }
-                        SourceFilterOperator::LessThanOrEqual => {
-                            logical.push_str(&format!("{identifier} <= {parameter}"));
-                        }
-                        SourceFilterOperator::GreaterThan => {
-                            logical.push_str(&format!("{identifier} > {parameter}"));
-                        }
-                        SourceFilterOperator::GreaterThanOrEqual => {
-                            logical.push_str(&format!("{identifier} >= {parameter}"));
-                        }
-                        SourceFilterOperator::Contains => logical.push_str(&format!(
-                            "instr(CAST({identifier} AS TEXT), {parameter}) > 0"
-                        )),
-                        SourceFilterOperator::Prefix => logical.push_str(&format!(
-                            "instr(CAST({identifier} AS TEXT), {parameter}) = 1"
-                        )),
-                        SourceFilterOperator::IsNull | SourceFilterOperator::IsNotNull => {
-                            unreachable!("handled above")
-                        }
-                    }
+                SourceFilterOperator::Contains => {
+                    format!("instr(CAST({identifier} AS TEXT), {}) > 0", parameter()?)
                 }
-            }
+                SourceFilterOperator::Prefix => {
+                    format!("instr(CAST({identifier} AS TEXT), {}) = 1", parameter()?)
+                }
+            };
+            logical.push_str(&expression);
         }
     }
+    append_order_by(&mut logical, definition, query, identity)?;
+    let probe_limit = query.limit.get().saturating_add(1);
+    let execution_sql = format!("{logical} LIMIT {probe_limit}");
+    crate::append_format(&mut logical, format_args!(" LIMIT {}", query.limit));
+    let copyable_sql = render_copyable_sql(&logical, &parameters);
+    Ok(CompiledSqliteQuery {
+        execution_sql,
+        execution_parameters: parameters.clone(),
+        provenance: NativeQueryArtifact {
+            language: NativeQueryLanguage::Sql,
+            base: query.native_query.clone(),
+            logical,
+            parameters: parameters
+                .into_iter()
+                .map(NativeQueryParameter::Value)
+                .collect(),
+            copyable: copyable_sql,
+        },
+    })
+}
+
+fn append_order_by(
+    logical: &mut String,
+    definition: &TableDefinition,
+    query: &SourceQuery,
+    identity: &SqliteIdentityPlan,
+) -> anyhow::Result<()> {
     let mut order = query
         .order_by
         .iter()
         .map(|sort| {
             let column = definition
                 .columns
-                .get(sort.column.ordinal as usize)
+                .get(sort.column.index())
                 .ok_or_else(|| anyhow::anyhow!("source sort column is unavailable"))?;
             Ok(format!(
                 "{} {}",
@@ -1093,27 +1037,7 @@ fn compile_sqlite_query(
         logical.push_str(" ORDER BY ");
         logical.push_str(&order.join(", "));
     }
-    logical.push_str(&format!(" LIMIT {}", query.limit));
-    let copyable_sql = render_copyable_sql(&logical, &parameters);
-    let logical_without_limit = logical
-        .strip_suffix(&format!(" LIMIT {}", query.limit))
-        .expect("compiler adds limit");
-    let probe_limit = query.limit.get().saturating_add(1);
-    let execution_sql = format!("{logical_without_limit} LIMIT {probe_limit}");
-    Ok(CompiledSqliteQuery {
-        execution_sql,
-        execution_parameters: parameters.clone(),
-        provenance: NativeQueryArtifact {
-            language: NativeQueryLanguage::Sql,
-            base: query.native_query.clone(),
-            logical,
-            parameters: parameters
-                .into_iter()
-                .map(NativeQueryParameter::Value)
-                .collect(),
-            copyable: copyable_sql,
-        },
-    })
+    Ok(())
 }
 
 fn source_column_name(column: &ColumnDefinition) -> anyhow::Result<&str> {
@@ -1130,7 +1054,10 @@ fn quote_identifier(identifier: &str) -> String {
 fn render_copyable_sql(sql: &str, parameters: &[SourceOperand]) -> String {
     let mut rendered = sql.to_owned();
     for (index, value) in parameters.iter().enumerate().rev() {
-        rendered = rendered.replace(&format!("?{}", index + 1), &render_sql_literal(value));
+        rendered = rendered.replace(
+            &format!("?{}", crate::table::one_based(index)),
+            &render_sql_literal(value),
+        );
     }
     rendered
 }
@@ -1143,10 +1070,10 @@ fn render_sql_literal(value: &SourceOperand) -> String {
         SourceOperand::Float(value) => value.to_string(),
         SourceOperand::Text(value) => format!("'{}'", value.replace('\'', "''")),
         SourceOperand::Binary(value) => {
-            let hex = value
-                .iter()
-                .map(|byte| format!("{byte:02X}"))
-                .collect::<String>();
+            let mut hex = String::new();
+            for byte in value {
+                crate::append_format(&mut hex, format_args!("{byte:02X}"));
+            }
             format!("X'{hex}'")
         }
     }
@@ -1310,7 +1237,7 @@ impl TursoTableStore {
         self.cached.push(Row::new(
             RowId {
                 generation: self.definition.generation,
-                ordinal: ordinal as u64,
+                ordinal: crate::table::size_u64(ordinal),
             },
             cells,
         ));
@@ -1389,12 +1316,15 @@ impl TableStore for TursoTableStore {
                 let end = request.start.0.saturating_add(request.max_rows);
                 self.fetch_through(end.saturating_sub(1))?;
                 let mut visited = 0;
-                for index in request.start.0..end.min(self.cached.len()) {
-                    visited += 1;
-                    if visitor
-                        .visit(RowIndex(index), &self.cached[index])
-                        .is_break()
-                    {
+                for (index, row) in self
+                    .cached
+                    .iter()
+                    .enumerate()
+                    .take(end)
+                    .skip(request.start.0)
+                {
+                    visited = crate::table::next_row_index(visited)?;
+                    if visitor.visit(RowIndex(index), row).is_break() {
                         return Ok(ScanProgress {
                             visited,
                             next: Some(RowIndex(index.saturating_add(1))),
@@ -1417,17 +1347,17 @@ impl TableStore for TursoTableStore {
                 self.fetch_through(request.start.0)?;
                 let mut visited = 0;
                 let mut current = request.start.0.min(self.cached.len().saturating_sub(1));
-                loop {
-                    visited += 1;
-                    if visitor
-                        .visit(RowIndex(current), &self.cached[current])
-                        .is_break()
+                while let Some(row) = self.cached.get(current) {
+                    visited = crate::table::next_row_index(visited)?;
+                    if visitor.visit(RowIndex(current), row).is_break()
                         || visited >= request.max_rows
-                        || current == 0
                     {
                         break;
                     }
-                    current -= 1;
+                    let Some(previous) = current.checked_sub(1) else {
+                        break;
+                    };
+                    current = previous;
                 }
                 let reached_end = current == 0;
                 Ok(ScanProgress {
@@ -1473,12 +1403,12 @@ impl TableStore for TursoTableStore {
     ) -> anyhow::Result<SourceQueryExecution> {
         validate_source_query(&self.definition, query)?;
         let definition = self.definition.clone();
-        let store = Box::new(Self::start(
+        let store: Box<dyn TableStore> = Box::new(Self::start(
             self.session.clone(),
             definition.clone(),
             self.identity_plan.clone(),
             query.clone(),
-        )?) as Box<dyn TableStore>;
+        )?);
         Ok(SourceQueryExecution::SourceExecuted(
             crate::table::SourceResult::from_store(definition, store),
         ))
@@ -1508,12 +1438,12 @@ impl TableStore for TursoTableStore {
                 } else {
                     (definition, identity_plan, query)
                 };
-                let store = Box::new(TursoTableStore::start(
+                let store: Box<dyn TableStore> = Box::new(TursoTableStore::start(
                     session,
                     definition.clone(),
                     identity_plan,
                     query,
-                )?) as Box<dyn TableStore>;
+                )?);
                 Ok(crate::table::SourceResult::from_store(definition, store))
             },
         )))
@@ -1539,6 +1469,19 @@ impl TableStore for TursoTableStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminator_ignores_quoted_delimiters_and_trailing_comments() {
+        let sql = "SELECT 'é;''x', [;], \";\"; /* ; */ -- ;";
+        assert_eq!(
+            remove_trailing_statement_terminator(sql),
+            "SELECT 'é;''x', [;], \";\" /* ; */ -- ;"
+        );
+        assert_eq!(
+            remove_trailing_statement_terminator(" SELECT ';' -- ; "),
+            "SELECT ';' -- ;"
+        );
+    }
 
     fn create_database(path: &Path, statements: &[&str]) {
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -1778,12 +1721,11 @@ mod tests {
         assert!(!provenance.copyable.contains("LIMIT 2"));
 
         options.table = Some("missing".to_owned());
-        let error = match SqliteAdapter.open(
+        let Err(error) = SqliteAdapter.open(
             InputSource::Path(directory.path().join("catalog.db")),
             &options,
-        ) {
-            Ok(_) => panic!("missing relation unexpectedly opened"),
-            Err(error) => error,
+        ) else {
+            panic!("missing relation unexpectedly opened")
         };
         assert_eq!(error.to_string(), "relation 'missing' was not found");
 
@@ -2150,9 +2092,10 @@ mod tests {
                     column: table.definition.columns[1].id,
                     direction: SortDirection::Descending,
                 });
-                let mut replacement = match table.store.execute_source_query(&query).unwrap() {
-                    SourceQueryExecution::SourceExecuted(store) => store,
-                    _ => panic!("SQLite query was not source executed"),
+                let SourceQueryExecution::SourceExecuted(mut replacement) =
+                    table.store.execute_source_query(&query).unwrap()
+                else {
+                    panic!("SQLite query was not source executed")
                 };
                 assert_eq!(replacement.store.materialize().unwrap().rows().len(), 2);
             }

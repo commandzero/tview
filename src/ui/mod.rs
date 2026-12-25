@@ -55,6 +55,12 @@ fn default_ui_theme_value() -> ResolvedTheme {
     default_theme_for_terminal(terminal_color_mode_from_env())
 }
 
+// Clip layout distances to the terminal coordinate range. Oversized gaps
+// move the next column off screen instead of wrapping into visible cells.
+fn terminal_width(width: usize) -> u16 {
+    u16::try_from(width).unwrap_or(u16::MAX)
+}
+
 pub fn render_table_with_theme(
     view: &mut TableView,
     area: Rect,
@@ -71,73 +77,21 @@ pub fn render_table_with_theme(
 
     let cursor = view.cursor();
     let viewport = view.viewport();
-    let row_progress = match view.row_count_state() {
-        crate::table::RowCount::Exact(_) => String::new(),
-        crate::table::RowCount::AtLeast(count) => format!(" {count}+ rows"),
-        crate::table::RowCount::Unknown => " ? rows".to_owned(),
-    };
-    let location = format!(
-        " ({},{}){} ",
-        cursor.row + 1,
-        cursor.column + 1,
-        row_progress
-    );
-    buffer.set_string(area.x, area.y, &location, theme.style("table.location"));
-
-    if let Some(cell) = view.current_cell() {
-        buffer.set_string(
-            area.x + location.len() as u16 + 1,
-            area.y,
-            cell,
-            theme.style("table.current_cell"),
-        );
-    }
-
+    render_location(view, area, buffer, theme);
     if area.height <= 1 {
         return;
     }
 
-    for x in area.x..area.x + area.width {
-        buffer[(x, area.y + 1)].set_symbol("─");
-        buffer[(x, area.y + 1)].set_style(theme.style("table.divider"));
+    for x in area.x..area.right() {
+        buffer[(x, area.y.saturating_add(1))].set_symbol("─");
+        buffer[(x, area.y.saturating_add(1))].set_style(theme.style("table.divider"));
     }
 
-    let mut row_y = area.y + 2;
+    let mut row_y = area.y.saturating_add(2);
     let widths = view.effective_column_widths_cached();
     let source_columns = view.visible_source_columns_vec();
     let alignments = column_alignments(view);
-    let left_alignments = vec![Alignment::Left; widths.len()];
-
-    if view.header_visible() {
-        if let Some(header) = view.rendered_header() {
-            render_row(
-                buffer,
-                &header,
-                RowRender {
-                    area,
-                    y: row_y,
-                    widths: &widths,
-                    style: theme.style("table.header"),
-                    selected_style: theme.style_or("table.header_selected", "table.header"),
-                    selected_column: Some(cursor.column),
-                    column_offset: viewport.origin.column,
-                    visible_column_count: viewport.width,
-                    column_gap: view.column_gap(),
-                    alignments: &left_alignments,
-                    hidden_boundaries: Some(&hidden_boundaries(view)),
-                    marker_style: theme.style("table.hidden_marker"),
-                    prefix_style: Some(theme.style_or("table.header_glyph", "table.divider")),
-                    cell_styles: None,
-                    preserve_selected_fg: None,
-                    search_matches: None,
-                    search_query: None,
-                    search_style: Style::default(),
-                },
-            );
-            row_y += 1;
-        }
-    }
-
+    row_y = render_header(view, area, buffer, theme, &widths, row_y);
     let row_end = viewport
         .origin
         .row
@@ -147,7 +101,7 @@ pub fn render_table_with_theme(
     let mut preserve_selected_fg = Vec::with_capacity(viewport.width);
     let mut search_matches = Vec::with_capacity(viewport.width);
     for idx in viewport.origin.row..row_end {
-        if row_y >= area.y + area.height {
+        if row_y >= area.bottom() {
             break;
         }
         let Some(row) = view.rendered_visible_row(idx) else {
@@ -188,7 +142,7 @@ pub fn render_table_with_theme(
         render_row(
             buffer,
             &row,
-            RowRender {
+            &RowRender {
                 area,
                 y: row_y,
                 widths: &widths,
@@ -209,7 +163,79 @@ pub fn render_table_with_theme(
                 search_style: theme.style("search.highlight"),
             },
         );
-        row_y += 1;
+        row_y = row_y.saturating_add(1);
+    }
+}
+
+fn render_header(
+    view: &TableView,
+    area: Rect,
+    buffer: &mut Buffer,
+    theme: &ResolvedTheme,
+    widths: &[usize],
+    mut row_y: u16,
+) -> u16 {
+    let cursor = view.cursor();
+    let viewport = view.viewport();
+    let left_alignments = vec![Alignment::Left; widths.len()];
+
+    if view.header_visible() && row_y < area.bottom() {
+        if let Some(header) = view.rendered_header() {
+            render_row(
+                buffer,
+                &header,
+                &RowRender {
+                    area,
+                    y: row_y,
+                    widths,
+                    style: theme.style("table.header"),
+                    selected_style: theme.style_or("table.header_selected", "table.header"),
+                    selected_column: Some(cursor.column),
+                    column_offset: viewport.origin.column,
+                    visible_column_count: viewport.width,
+                    column_gap: view.column_gap(),
+                    alignments: &left_alignments,
+                    hidden_boundaries: Some(&hidden_boundaries(view)),
+                    marker_style: theme.style("table.hidden_marker"),
+                    prefix_style: Some(theme.style_or("table.header_glyph", "table.divider")),
+                    cell_styles: None,
+                    preserve_selected_fg: None,
+                    search_matches: None,
+                    search_query: None,
+                    search_style: Style::default(),
+                },
+            );
+            row_y = row_y.saturating_add(1);
+        }
+    }
+
+    row_y
+}
+
+fn render_location(view: &TableView, area: Rect, buffer: &mut Buffer, theme: &ResolvedTheme) {
+    let cursor = view.cursor();
+    let row_progress = match view.row_count_state() {
+        crate::table::RowCount::Exact(_) => String::new(),
+        crate::table::RowCount::AtLeast(count) => format!(" {count}+ rows"),
+        crate::table::RowCount::Unknown => " ? rows".to_owned(),
+    };
+    let location = format!(
+        " ({},{}){} ",
+        crate::table::one_based(cursor.row),
+        crate::table::one_based(cursor.column),
+        row_progress
+    );
+    buffer.set_string(area.x, area.y, &location, theme.style("table.location"));
+
+    if let Some(cell) = view.current_cell() {
+        buffer.set_string(
+            area.x
+                .saturating_add(terminal_width(location.len()))
+                .saturating_add(1),
+            area.y,
+            cell,
+            theme.style("table.current_cell"),
+        );
     }
 }
 
@@ -226,17 +252,17 @@ pub fn render_footer_with_theme(
     if area.height == 0 {
         return;
     }
-    let y = area.y + area.height - 1;
-    for x in area.x..area.x + area.width {
+    let y = area.bottom().saturating_sub(1);
+    for x in area.x..area.right() {
         buffer[(x, y)].set_symbol(" ");
     }
     if let Some(message) = message {
-        let text = truncate_cell(message, area.width as usize, "…");
+        let text = truncate_cell(message, usize::from(area.width), "…");
         buffer.set_stringn(
             area.x,
             y,
             &text,
-            area.width as usize,
+            usize::from(area.width),
             theme.style("message.footer"),
         );
     }
@@ -259,8 +285,8 @@ fn render_popup_with_actions(
     }
     let popup_style = theme.style("popup.background");
     let border_style = theme.style("popup.border");
-    let x2 = area.x + area.width - 1;
-    let y2 = area.y + area.height - 1;
+    let x2 = area.right().saturating_sub(1);
+    let y2 = area.bottom().saturating_sub(1);
 
     for y in area.y..=y2 {
         for x in area.x..=x2 {
@@ -292,15 +318,15 @@ fn render_popup_with_actions(
     buffer[(area.x, y2)].set_style(border_style);
     buffer[(x2, y2)].set_style(border_style);
 
-    let title_width = area.width.saturating_sub(4) as usize;
+    let title_width = usize::from(area.width.saturating_sub(4));
     if title_width > 0 {
         let title = truncate_cell(title, title_width, "…").trim_end().to_owned();
         let title = format!("─ {title} ");
         buffer.set_stringn(
-            area.x + 1,
+            area.x.saturating_add(1),
             area.y,
             &title,
-            area.width.saturating_sub(2) as usize,
+            usize::from(area.width.saturating_sub(2)),
             theme.style("popup.title"),
         );
     }
@@ -310,27 +336,25 @@ fn render_popup_with_actions(
             .map(|action| format!("[ {action} ]"))
             .collect::<Vec<_>>()
             .join(" ");
-        let width = UnicodeWidthStr::width(footer.as_str()) as u16;
-        let available = area.width.saturating_sub(3) as usize;
+        let width = terminal_width(UnicodeWidthStr::width(footer.as_str()));
+        let available = usize::from(area.width.saturating_sub(3));
         if available > 0 {
             let text = truncate_cell(&footer, available, "…").trim_end().to_owned();
-            let width = width.min(available as u16);
+            let width = width.min(terminal_width(available));
             let x = x2.saturating_sub(width).saturating_sub(1);
             buffer.set_stringn(x, y2, &text, available, theme.style("popup.action"));
         }
     }
-    for (offset, line) in body
-        .lines()
-        .take(area.height.saturating_sub(4) as usize)
-        .enumerate()
+    for (line_y, line) in
+        (area.y.saturating_add(2)..area.bottom().saturating_sub(2)).zip(body.lines())
     {
-        let content_width = area.width.saturating_sub(4) as usize;
+        let content_width = usize::from(area.width.saturating_sub(4));
         if content_width == 0 {
             break;
         }
         buffer.set_stringn(
-            area.x + 2,
-            area.y + 2 + offset as u16,
+            area.x.saturating_add(2),
+            line_y,
             truncate_cell(line, content_width, "…"),
             content_width,
             theme.style("popup.body"),
@@ -359,19 +383,20 @@ struct RowRender<'a> {
     search_style: Style,
 }
 
-fn render_row(buffer: &mut Buffer, row: &[String], render: RowRender<'_>) {
+fn render_row(buffer: &mut Buffer, row: &[String], render: &RowRender<'_>) {
     let mut x = render.area.x;
     let area_end = render.area.x.saturating_add(render.area.width);
-    for (column, cell) in row
+    for (visible, (column, cell)) in row
         .iter()
         .enumerate()
         .skip(render.column_offset)
         .take(render.visible_column_count)
+        .enumerate()
     {
         if x >= area_end {
             break;
         }
-        let remaining_width = area_end.saturating_sub(x) as usize;
+        let remaining_width = usize::from(area_end.saturating_sub(x));
         if remaining_width == 0 {
             break;
         }
@@ -383,13 +408,13 @@ fn render_row(buffer: &mut Buffer, row: &[String], render: RowRender<'_>) {
             .min(remaining_width);
         let base_style = render
             .cell_styles
-            .and_then(|styles| styles.get(column - render.column_offset))
+            .and_then(|styles| styles.get(visible))
             .copied()
             .unwrap_or(render.style);
         let style = if render.selected_column == Some(column) {
             let preserve_fg = render
                 .preserve_selected_fg
-                .and_then(|preserve| preserve.get(column - render.column_offset))
+                .and_then(|preserve| preserve.get(visible))
                 .copied()
                 .unwrap_or(false);
             if preserve_fg {
@@ -406,7 +431,7 @@ fn render_row(buffer: &mut Buffer, row: &[String], render: RowRender<'_>) {
         if let Some(query) = render.search_query {
             let search_matched = render
                 .search_matches
-                .and_then(|matches| matches.get(column - render.column_offset))
+                .and_then(|matches| matches.get(visible))
                 .copied()
                 .unwrap_or(false);
             if search_matched {
@@ -434,24 +459,26 @@ fn render_row(buffer: &mut Buffer, row: &[String], render: RowRender<'_>) {
         if let Some(prefix_style) = render.prefix_style {
             let prefix_width = header_prefix_width(&cell).min(width);
             for offset in 0..prefix_width {
-                buffer[(x + offset as u16, render.y)].set_style(overlay_style(style, prefix_style));
+                buffer[(x.saturating_add(terminal_width(offset)), render.y)]
+                    .set_style(overlay_style(style, prefix_style));
             }
         }
-        let gap_start = x.saturating_add(width as u16);
-        let marker_x = gap_start.saturating_add(render.column_gap.saturating_sub(1) as u16);
+        let gap_start = x.saturating_add(terminal_width(width));
+        let marker_x =
+            gap_start.saturating_add(terminal_width(render.column_gap.saturating_sub(1)));
         if render.column_gap > 0
             && render
                 .hidden_boundaries
-                .and_then(|boundaries| boundaries.get(column + 1))
+                .and_then(|boundaries| boundaries.get(column.checked_add(1)?))
                 .copied()
                 .unwrap_or(false)
-            && marker_x < render.area.x + render.area.width
+            && marker_x < render.area.right()
         {
             buffer.set_stringn(marker_x, render.y, "|", 1, render.marker_style);
         }
         x = x
-            .saturating_add(width as u16)
-            .saturating_add(render.column_gap as u16);
+            .saturating_add(terminal_width(width))
+            .saturating_add(terminal_width(render.column_gap));
     }
 }
 
@@ -468,11 +495,15 @@ fn highlight_search_matches(
     let mut highlighted = false;
     for range in query.find_iter(cell) {
         highlighted = true;
-        let mut offset = UnicodeWidthStr::width(&cell[..range.start]);
-        for ch in cell[range].chars() {
+        let (prefix, _) = cell.split_at(range.start);
+        let mut offset = UnicodeWidthStr::width(prefix);
+        let Some(matched) = cell.get(range) else {
+            continue;
+        };
+        for ch in matched.chars() {
             let ch_width = ch.width().unwrap_or(0);
             for cell_offset in offset..offset.saturating_add(ch_width).min(width) {
-                let cell = &mut buffer[(x + cell_offset as u16, y)];
+                let cell = &mut buffer[(x.saturating_add(terminal_width(cell_offset)), y)];
                 cell.set_style(overlay_style(cell.style(), search_style));
             }
             offset = offset.saturating_add(ch_width);
@@ -506,7 +537,7 @@ fn highlight_visible_cell_content(
         .saturating_add(UnicodeWidthStr::width(content))
         .min(width);
     for cell_offset in start..end {
-        let cell = &mut buffer[(x + cell_offset as u16, y)];
+        let cell = &mut buffer[(x.saturating_add(terminal_width(cell_offset)), y)];
         cell.set_style(overlay_style(cell.style(), search_style));
     }
 }
@@ -581,13 +612,13 @@ fn visible_column_capacity(view: &mut TableView, area: Rect) -> usize {
     let area_width = usize::from(area.width);
     let mut used = 0usize;
     let mut columns = 0usize;
-    for width in widths.iter().skip(view.viewport().origin.column) {
-        let gap = usize::from(columns > 0) * view.column_gap();
+    for (count, width) in (1..).zip(widths.iter().skip(view.viewport().origin.column)) {
+        let gap = if columns > 0 { view.column_gap() } else { 0 };
         let column_start = used.saturating_add(gap);
         if column_start >= area_width {
             break;
         }
-        columns += 1;
+        columns = count;
         let column_end = column_start.saturating_add(*width);
         if column_end >= area_width {
             break;
@@ -667,8 +698,8 @@ pub fn render_relation_picker_with_theme(
     if area.width < 4 || area.height < 4 {
         return;
     }
-    let width = area.width.saturating_sub(4) as usize;
-    let height = area.height.saturating_sub(4) as usize;
+    let width = usize::from(area.width.saturating_sub(4));
+    let height = usize::from(area.height.saturating_sub(4));
     let selected = selected.min(relations.len().saturating_sub(1));
     let mut display_rows: Vec<(Option<usize>, String)> = Vec::new();
     if elasticsearch {
@@ -707,23 +738,27 @@ pub fn render_relation_picker_with_theme(
         .saturating_add(1)
         .saturating_sub(height)
         .min(display_rows.len().saturating_sub(height));
-    for (row, (offset, label)) in display_rows.iter().skip(start).take(height).enumerate() {
+    for (row_y, (offset, label)) in (area.y.saturating_add(2)..area.bottom().saturating_sub(2))
+        .zip(display_rows.iter().skip(start))
+    {
         let Some(offset) = *offset else {
             buffer.set_stringn(
-                area.x + 2,
-                area.y + 2 + row as u16,
+                area.x.saturating_add(2),
+                row_y,
                 label,
                 width,
                 theme.style("popup.label"),
             );
             continue;
         };
-        let relation = &relations[offset];
+        let Some(relation) = relations.get(offset) else {
+            continue;
+        };
         let (suffix, style) = match &relation.availability {
             RelationAvailability::Selectable if offset == selected => {
-                ("".to_owned(), theme.style("popup.active"))
+                (String::new(), theme.style("popup.active"))
             }
-            RelationAvailability::Selectable => ("".to_owned(), theme.style("popup.body")),
+            RelationAvailability::Selectable => (String::new(), theme.style("popup.body")),
             RelationAvailability::Unavailable { reason } => {
                 (format!(" — {reason}"), theme.style("popup.disabled"))
             }
@@ -734,8 +769,8 @@ pub fn render_relation_picker_with_theme(
             "  "
         };
         buffer.set_stringn(
-            area.x + 2,
-            area.y + 2 + row as u16,
+            area.x.saturating_add(2),
+            row_y,
             format!("{prefix}{label}{suffix}"),
             width,
             style,
@@ -778,7 +813,7 @@ pub fn render_saved_view_popup_with_theme(
     } else {
         &["Save", "Cancel"]
     };
-    let content_height = area.height.saturating_sub(4) as usize;
+    let content_height = usize::from(area.height.saturating_sub(4));
     let yaml_body = yaml
         .lines()
         .skip(scroll)
@@ -840,10 +875,10 @@ pub(crate) fn render_column_info_popup_with_theme(
     let section_title_style = theme.style_or("popup.section_title", "popup.active");
     let option_style = theme.style("popup.action");
     let selected_option_style = theme.style_or("popup.option_selected", "popup.action");
-    let content_x = area.x + 2;
-    let content_y = area.y + 2;
-    let content_width = area.width.saturating_sub(4) as usize;
-    let content_height = area.height.saturating_sub(4) as usize;
+    let content_x = area.x.saturating_add(2);
+    let content_y = area.y.saturating_add(2);
+    let content_width = usize::from(area.width.saturating_sub(4));
+    let content_height = usize::from(area.height.saturating_sub(4));
 
     buffer.set_stringn(
         content_x,
@@ -858,16 +893,18 @@ pub(crate) fn render_column_info_popup_with_theme(
     if column_width == 0 || content_height <= 2 {
         return;
     }
-    let mut left_y = content_y + 2;
-    let mut right_y = content_y + 2;
-    let max_y = area.y + area.height.saturating_sub(2);
+    let mut left_y = content_y.saturating_add(2);
+    let mut right_y = content_y.saturating_add(2);
+    let max_y = area.bottom().saturating_sub(2);
 
     for (idx, section) in popup.sections.iter().enumerate() {
         let column = idx % 2;
         let x = if column == 0 {
             content_x
         } else {
-            content_x + column_width as u16 + column_gap as u16
+            content_x
+                .saturating_add(terminal_width(column_width))
+                .saturating_add(terminal_width(column_gap))
         };
         let y = if column == 0 {
             &mut left_y
@@ -922,7 +959,7 @@ fn render_column_info_section(
             section_title_style
         },
     );
-    *y += 1;
+    *y = y.saturating_add(1);
 
     for option in &section.options {
         if *y >= max_y {
@@ -943,7 +980,7 @@ fn render_column_info_section(
                 option_style
             },
         );
-        *y += 1;
+        *y = y.saturating_add(1);
     }
 
     for detail in &section.details {
@@ -952,7 +989,7 @@ fn render_column_info_section(
         }
         let text = format!("    {detail}");
         buffer.set_stringn(x, *y, truncate_cell(&text, width, "…"), width, popup_style);
-        *y += 1;
+        *y = y.saturating_add(1);
     }
     *y = y.saturating_add(1);
 }
@@ -967,7 +1004,7 @@ pub fn render_help_popup_with_theme(
     buffer: &mut Buffer,
     theme: &ResolvedTheme,
 ) {
-    let content_width = area.width.saturating_sub(4) as usize;
+    let content_width = usize::from(area.width.saturating_sub(4));
     let key_width = bindings
         .iter()
         .map(|binding| UnicodeWidthStr::width(binding.keys))
@@ -977,14 +1014,17 @@ pub fn render_help_popup_with_theme(
     let body = if content_width >= 74 && bindings.len() > 12 {
         let split_at = bindings.len().div_ceil(2);
         let column_gap = 2;
-        let column_width = (content_width - column_gap) / 2;
-        (0..split_at)
-            .map(|idx| {
-                let left = format_binding(&bindings[idx], key_width, column_width);
-                let right = bindings
-                    .get(idx + split_at)
-                    .map(|binding| format_binding(binding, key_width, column_width))
-                    .unwrap_or_else(|| " ".repeat(column_width));
+        let column_width = content_width.saturating_sub(column_gap) / 2;
+        let (first, second) = bindings.split_at(split_at);
+        first
+            .iter()
+            .enumerate()
+            .map(|(idx, binding)| {
+                let left = format_binding(binding, key_width, column_width);
+                let right = second.get(idx).map_or_else(
+                    || " ".repeat(column_width),
+                    |binding| format_binding(binding, key_width, column_width),
+                );
                 format!("{left}{}{}", " ".repeat(column_gap), right)
             })
             .collect::<Vec<_>>()
@@ -1002,7 +1042,7 @@ pub fn render_help_popup_with_theme(
 
 fn format_binding(binding: &KeyBinding, key_width: usize, column_width: usize) -> String {
     let separator_width = 1;
-    if column_width <= key_width + separator_width {
+    if column_width.saturating_sub(separator_width) <= key_width {
         return fit_text(binding.keys, column_width);
     }
     let desc_width = column_width
@@ -1079,23 +1119,23 @@ pub(crate) fn render_filter_prompt_with_theme(
     let popup_style = theme.style("popup.body");
     let option_style = theme.style("popup.action");
     let disabled_style = theme.style("popup.disabled");
-    let content_x = area.x + 2;
-    let content_width = area.width.saturating_sub(4) as usize;
-    let mut y = area.y + 2;
-    let max_y = area.y + area.height.saturating_sub(2);
+    let content_x = area.x.saturating_add(2);
+    let content_width = usize::from(area.width.saturating_sub(4));
+    let mut y = area.y.saturating_add(2);
+    let max_y = area.bottom().saturating_sub(2);
 
     buffer.set_stringn(
         content_x,
         y,
         truncate_cell(
-            &format!("{mode} column {}", prompt.column + 1),
+            &format!("{mode} column {}", crate::table::one_based(prompt.column)),
             content_width,
             "…",
         ),
         content_width,
         popup_style,
     );
-    y += 1;
+    y = y.saturating_add(1);
     if y >= max_y {
         return;
     }
@@ -1109,7 +1149,7 @@ pub(crate) fn render_filter_prompt_with_theme(
         option_style,
         disabled_style,
     );
-    y += 1;
+    y = y.saturating_add(1);
     if y >= max_y {
         return;
     }
@@ -1122,7 +1162,7 @@ pub(crate) fn render_filter_prompt_with_theme(
         popup_style,
     );
     if let Some(error) = prompt.error {
-        y += 1;
+        y = y.saturating_add(1);
         if y < max_y {
             buffer.set_stringn(
                 content_x,
@@ -1158,9 +1198,10 @@ fn render_filter_kind_radios(
             " "
         };
         let text = format!("({selected}) {label}");
-        let prefix = usize::from(idx > 0) * 2;
-        let item_width = prefix + UnicodeWidthStr::width(text.as_str());
-        if used + item_width > width {
+        let prefix = if idx > 0 { 2 } else { 0 };
+        let start = used.saturating_add(prefix);
+        let end = start.saturating_add(UnicodeWidthStr::width(text.as_str()));
+        if end > width {
             break;
         }
         let style = if prompt.enabled_kinds.contains(&kind) {
@@ -1168,12 +1209,13 @@ fn render_filter_kind_radios(
         } else {
             disabled_style
         };
-        let item_x = x + used as u16 + prefix as u16;
+        let item_x = x.saturating_add(terminal_width(start));
         buffer.set_string(item_x, y, &text, style);
-        used += item_width;
+        used = end;
     }
 }
 
+#[must_use]
 pub fn truncate_cell(cell: &str, width: usize, truncation: &str) -> String {
     if width == 0 {
         return String::new();
@@ -1187,16 +1229,16 @@ pub fn truncate_cell(cell: &str, width: usize, truncation: &str) -> String {
         return truncation.chars().take(1).collect();
     }
 
-    let target = width - truncation_width;
+    let target = width.abs_diff(truncation_width);
     let mut rendered = String::new();
-    let mut used = 0;
+    let mut used = 0usize;
     for ch in cell.chars() {
         let ch_width = ch.width().unwrap_or(0);
-        if used + ch_width > target {
+        let Some(end) = used.checked_add(ch_width).filter(|&end| end <= target) else {
             break;
-        }
+        };
         rendered.push(ch);
-        used += ch_width;
+        used = end;
     }
     rendered.push_str(&" ".repeat(target.saturating_sub(used)));
     rendered.push_str(truncation);
@@ -1219,9 +1261,9 @@ mod tests {
 
     fn buffer_text(buffer: &Buffer) -> String {
         let area = buffer.area;
-        (area.y..area.y + area.height)
+        (area.y..area.bottom())
             .map(|y| {
-                (area.x..area.x + area.width)
+                (area.x..area.right())
                     .map(|x| buffer[(x, y)].symbol())
                     .collect::<String>()
             })
@@ -1268,7 +1310,7 @@ mod tests {
             Viewport::new(10, 1),
         );
         let parsed = crate::saved_views::parse_saved_view_yaml(
-            r#"
+            r"
 name: flags
 filenames: [flags.csv]
 source: {}
@@ -1276,7 +1318,7 @@ view:
   columns:
     Flag:
       type: boolean
-"#,
+",
         )
         .expect("parse");
         view.install_saved_binding(parsed.view.view, true);
@@ -1295,8 +1337,8 @@ view:
         let mut buffer = Buffer::empty(area);
         render_table(&mut view, area, &mut buffer);
         let text = buffer_text(&buffer);
-        assert!(text.contains("1"));
-        assert!(text.contains("3"));
+        assert!(text.contains('1'));
+        assert!(text.contains('3'));
     }
 
     #[test]
@@ -1669,7 +1711,7 @@ view:
             .expect("table");
         let mut view = TableView::from_opened_table(opened, Viewport::new(1, 3)).expect("view");
         let saved = crate::saved_views::parse_saved_view_yaml(
-            r#"
+            r"
 name: late
 filenames: [late.json]
 source: {}
@@ -1677,7 +1719,7 @@ view:
   columns:
     /late:
       label: Later
-"#,
+",
         )
         .expect("saved");
         view.install_saved_binding(saved.view.view, true);
@@ -1686,7 +1728,7 @@ view:
         let mut initial = Buffer::empty(area);
         render_table(&mut view, area, &mut initial);
         let initial = buffer_text(&initial);
-        assert!(initial.contains("a"));
+        assert!(initial.contains('a'));
         assert!(
             initial.contains('+'),
             "partial row count should be explicit"
@@ -1698,7 +1740,7 @@ view:
         render_table(&mut view, area, &mut completed);
         let completed = buffer_text(&completed);
         assert!(completed.contains("Later"));
-        assert!(completed.contains("6"));
+        assert!(completed.contains('6'));
     }
 
     #[test]
@@ -1767,7 +1809,7 @@ view:
             Viewport::new(10, 1),
         );
         let parsed = crate::saved_views::parse_saved_view_yaml(
-            r#"
+            r"
 name: colors
 filenames: [data.csv]
 source: {}
@@ -1777,7 +1819,7 @@ view:
       colors:
         - match:
             active: green
-"#,
+",
         )
         .expect("parse");
         view.install_saved_binding(parsed.view.view, true);
@@ -1937,7 +1979,7 @@ view:
         assert!(text.contains("Move a page"));
         assert!(!text.contains("PgUp/PgDn/J/KMove"));
 
-        assert!(text.contains("r"));
+        assert!(text.contains('r'));
         assert!(text.contains("s/S"));
         assert!(text.contains("Lexical sort"));
         assert!(text.contains("a/A"));

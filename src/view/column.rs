@@ -51,8 +51,7 @@ pub(crate) struct Columns {
 impl Columns {
     pub(crate) fn infer(header: Option<&[String]>, rows: &[Vec<String>]) -> Self {
         let column_count = header
-            .map(<[String]>::len)
-            .unwrap_or(0)
+            .map_or(0, <[String]>::len)
             .max(rows.iter().map(Vec::len).max().unwrap_or(0));
         let metadata = (0..column_count)
             .map(|column| {
@@ -86,8 +85,7 @@ impl Columns {
 
     pub(crate) fn is_numeric(&self, column: ColumnIndex) -> bool {
         self.metadata(column)
-            .map(ColumnMetadata::is_numeric)
-            .unwrap_or_default()
+            .is_some_and(ColumnMetadata::is_numeric)
     }
 }
 

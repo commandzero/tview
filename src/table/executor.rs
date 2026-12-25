@@ -22,6 +22,8 @@ pub enum ViewTransformValidationError {
     InvalidNumericOperand,
 }
 
+/// # Errors
+/// Returns an error if the generation, a column reference, or a filter operand is invalid.
 pub fn validate_source_query(
     definition: &TableDefinition,
     query: &SourceQuery,
@@ -53,6 +55,8 @@ pub fn validate_source_query(
     Ok(())
 }
 
+/// # Errors
+/// Returns an error if a reference is stale or a predicate is invalid.
 pub fn validate_view_transform(
     definition: &TableDefinition,
     query: &ViewTransform,
@@ -97,6 +101,8 @@ fn prepare_query(
         .collect()
 }
 
+/// # Errors
+/// Returns an error if validation, materialization, or local transformation fails.
 pub fn execute_view_transform(
     store: &mut dyn TableStore,
     definition: &TableDefinition,
@@ -134,6 +140,8 @@ pub(crate) fn execute_view_transform_with_profiles(
     )?))
 }
 
+/// # Errors
+/// Returns an error if the transform is invalid or the result cannot be built.
 pub fn execute_local_view_transform(
     base: &InMemoryTable,
     definition: &TableDefinition,
@@ -226,7 +234,7 @@ fn execute_prepared_local_query(
 }
 
 fn cell(row: &Row, column: ColumnId) -> &CellValue {
-    row.cells.get(column.ordinal as usize).unwrap_or(&NULL_CELL)
+    row.cells.get(column.index()).unwrap_or(&NULL_CELL)
 }
 
 fn predicate_matches(
@@ -289,7 +297,7 @@ fn numeric_value(
     profile: crate::ops::sort::NumericColumnProfile,
 ) -> Option<f64> {
     match value {
-        CellValue::Integer(value) => Some(*value as f64),
+        CellValue::Integer(value) => Some(crate::table::numeric_float(*value)),
         CellValue::Float(value) => Some(*value),
         CellValue::Text(value) => crate::ops::sort::parse_numeric_scalar(value, profile),
         _ => None,
@@ -389,7 +397,7 @@ mod tests {
                 generation,
                 ordinal,
             },
-            source_identity: ColumnSourceIdentity::Positional(ordinal as usize),
+            source_identity: ColumnSourceIdentity::Positional(usize::try_from(ordinal).unwrap()),
             display_name: format!("c{ordinal}"),
             source_declared_type: None,
             source_type: LogicalType::Mixed,

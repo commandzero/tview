@@ -46,8 +46,9 @@ pub struct Args {
     #[arg(short = 'o', long = "output", value_enum)]
     pub output: Option<OutputFormat>,
 
-    /// Write a colored table, optionally limited to TOP_LINES after saved-view sorting.
+    /// Optional row count for the sorted color-table shortcut.
     #[arg(
+        help = "Write a colored table, optionally limited to TOP_LINES after saved-view sorting",
         short = 't',
         long = "table-color",
         value_name = "TOP_LINES",
@@ -57,8 +58,9 @@ pub struct Args {
     )]
     pub table_color: Option<Option<std::num::NonZeroUsize>>,
 
-    /// Preview TOP_LINES as a colored table in source order, without saved-view sorting.
+    /// Row count for the source-order preview shortcut.
     #[arg(
+        help = "Preview TOP_LINES as a colored table in source order, without saved-view sorting",
         short = 'p',
         long = "preview",
         value_name = "TOP_LINES",
@@ -149,11 +151,14 @@ pub struct Args {
 }
 
 impl Args {
+    #[must_use]
     pub fn parse_args() -> Self {
         Self::try_parse_args_from(std::env::args_os()).unwrap_or_else(|error| error.exit())
     }
 
     /// Parse CLI arguments, accepting a separate decimal count after `-t`.
+    /// # Errors
+    /// Returns an error if arguments are invalid or Clap requests help or version output.
     pub fn try_parse_args_from<I, T>(args: I) -> Result<Self, clap::Error>
     where
         I: IntoIterator<Item = T>,
@@ -179,19 +184,16 @@ fn normalize_table_color_args(args: impl Iterator<Item = OsString>) -> Vec<OsStr
             break;
         }
         match shortcut_argument(&argument, &command) {
-            ShortcutArgument::TableColor(value_start) => {
-                let text = argument.to_str().expect("recognized UTF-8 option");
-                if value_start < text.len() {
-                    argument = format!("{}={}", &text[..value_start], &text[value_start..]).into();
-                } else if args
-                    .peek()
-                    .and_then(|value| value.to_str())
-                    .is_some_and(|value| {
+            ShortcutArgument::TableColor(prefix, suffix) => {
+                if !suffix.is_empty() {
+                    argument = format!("{prefix}={suffix}").into();
+                } else if let Some(count) = args.next_if(|value| {
+                    value.to_str().is_some_and(|value| {
                         !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
                     })
-                {
+                }) {
                     argument.push("=");
-                    argument.push(args.next().expect("peeked count"));
+                    argument.push(count);
                 }
                 normalized.push(argument);
             }
@@ -213,19 +215,22 @@ fn normalize_table_color_args(args: impl Iterator<Item = OsString>) -> Vec<OsStr
     normalized
 }
 
-enum ShortcutArgument {
+enum ShortcutArgument<'a> {
     Flag,
     ValueOption,
-    TableColor(usize),
+    TableColor(&'a str, &'a str),
     Positional,
 }
 
-fn shortcut_argument(argument: &std::ffi::OsStr, command: &clap::Command) -> ShortcutArgument {
+fn shortcut_argument<'a>(
+    argument: &'a std::ffi::OsStr,
+    command: &clap::Command,
+) -> ShortcutArgument<'a> {
     let Some(text) = argument.to_str() else {
         return ShortcutArgument::Positional;
     };
     if text == "--table-color" {
-        return ShortcutArgument::TableColor(text.len());
+        return ShortcutArgument::TableColor(text, "");
     }
     if let Some(long) = text.strip_prefix("--") {
         return if command
@@ -240,12 +245,13 @@ fn shortcut_argument(argument: &std::ffi::OsStr, command: &clap::Command) -> Sho
     if !text.starts_with('-') || text == "-" {
         return ShortcutArgument::Positional;
     }
-    for (index, short) in text.char_indices().skip(1) {
-        let value_start = index + short.len_utf8();
-        let suffix = &text[value_start..];
+    let mut chars = text.char_indices();
+    chars.next();
+    while let Some((_, short)) = chars.next() {
+        let suffix = chars.as_str();
         if short == 't' {
             if suffix.is_empty() || suffix.starts_with(|ch: char| ch.is_ascii_digit()) {
-                return ShortcutArgument::TableColor(value_start);
+                return ShortcutArgument::TableColor(text.split_at(chars.offset()).0, suffix);
             }
             if suffix.starts_with('=') {
                 return ShortcutArgument::Flag;
@@ -289,40 +295,122 @@ pub struct Config {
     pub saved_view: SavedViewSelection,
 }
 
-impl Config {
-    pub fn from_args(args: Args) -> Result<Self, CliError> {
-        let target = SourceTarget::from_cli_value(&args.filename);
-        if let Some(context) = target.elastic_context() {
-            context
-                .validate()
-                .map_err(|error| CliError::InvalidContext(error.to_string()))?;
-            #[cfg(not(feature = "elasticsearch"))]
-            return Err(CliError::ElasticsearchUnavailable);
-            #[cfg(feature = "elasticsearch")]
+fn validate_context(
+    #[cfg(feature = "elasticsearch")] args: &Args,
+    target: &SourceTarget,
+) -> Result<(), CliError> {
+    if let Some(context) = target.elastic_context() {
+        context
+            .validate()
+            .map_err(|error| CliError::InvalidContext(error.to_string()))?;
+        #[cfg(not(feature = "elasticsearch"))]
+        return Err(CliError::ElasticsearchUnavailable);
+        #[cfg(feature = "elasticsearch")]
+        {
+            if let Some(format) = args
+                .format
+                .filter(|format| !matches!(format, InputFormat::Auto | InputFormat::Elasticsearch))
             {
-                if args.format.is_some_and(|format| {
-                    !matches!(format, InputFormat::Auto | InputFormat::Elasticsearch)
-                }) {
-                    return Err(CliError::IncompatibleOptions {
-                        format: args.format.expect("checked format"),
-                        option: "an Elasticsearch context source",
-                    });
-                }
-                if context.table().is_some() {
-                    for (selected, option) in [
-                        (args.table.is_some(), "--table"),
-                        (args.query.is_some(), "--query"),
-                    ] {
-                        if selected {
-                            return Err(CliError::ConflictingOptions {
-                                option: "a context table suffix",
-                                other: option,
-                            });
-                        }
+                return Err(CliError::IncompatibleOptions {
+                    format,
+                    option: "an Elasticsearch context source",
+                });
+            }
+            if context.table().is_some() {
+                for (selected, option) in [
+                    (args.table.is_some(), "--table"),
+                    (args.query.is_some(), "--query"),
+                ] {
+                    if selected {
+                        return Err(CliError::ConflictingOptions {
+                            option: "a context table suffix",
+                            other: option,
+                        });
                     }
                 }
             }
         }
+    }
+    Ok(())
+}
+
+fn resolve_cli_format(
+    args: &Args,
+    #[cfg(feature = "elasticsearch")] target: &SourceTarget,
+) -> Result<Option<InputFormat>, CliError> {
+    let delimited_option_selected = args.encoding.is_some()
+        || args.delimiter.is_some()
+        || args.quoting.is_some()
+        || args.quote_char != "\"";
+    let explicit_format = args.format;
+    #[cfg(feature = "elasticsearch")]
+    let explicit_format = if target.elastic_context().is_some() {
+        Some(InputFormat::Elasticsearch)
+    } else {
+        explicit_format
+    };
+    if let Some(format) = explicit_format
+        .filter(|&format| delimited_option_selected && format_rejects_delimited_options(format))
+    {
+        return Err(CliError::IncompatibleOptions {
+            format,
+            option: "delimited parsing options",
+        });
+    }
+    if args.json_path.is_some()
+        && (explicit_format == Some(InputFormat::Delimited) || delimited_option_selected)
+    {
+        return Err(CliError::IncompatibleOptions {
+            format: InputFormat::Delimited,
+            option: "--json-path",
+        });
+    }
+    if let Some(format @ (InputFormat::Delimited | InputFormat::Ndjson)) =
+        explicit_format.filter(|_| {
+            matches!(
+                args.object_mode,
+                Some(ObjectMode::Record | ObjectMode::Entries)
+            )
+        })
+    {
+        return Err(CliError::IncompatibleOptions {
+            format,
+            option: "--object-mode",
+        });
+    }
+    #[cfg(any(feature = "sqlite", feature = "elasticsearch"))]
+    if let Some(
+        format @ (InputFormat::Delimited
+        | InputFormat::Json
+        | InputFormat::Ndjson
+        | InputFormat::Toon),
+    ) = explicit_format
+    {
+        for (selected, option) in [
+            (args.table.is_some(), "--table"),
+            (args.query.is_some(), "--query"),
+        ] {
+            if selected {
+                return Err(CliError::IncompatibleOptions { format, option });
+            }
+        }
+    }
+    // Explicit delimited parsing options must outrank a saved structured
+    // format. Keep the format automatic so SQLite signatures still win
+    // during source probing.
+    Ok(explicit_format.or_else(|| delimited_option_selected.then_some(InputFormat::Auto)))
+}
+
+impl Config {
+    /// # Errors
+    /// Returns an error if a value is invalid or the requested options conflict.
+    pub fn from_args(args: Args) -> Result<Self, CliError> {
+        let target = SourceTarget::from_cli_value(&args.filename);
+        validate_context(
+            #[cfg(feature = "elasticsearch")]
+            &args,
+            &target,
+        )?;
         let table_color_limit = args.table_color.flatten();
         if table_color_limit.is_some() {
             for (selected, option) in [
@@ -337,79 +425,11 @@ impl Config {
                 }
             }
         }
-        let delimited_option_selected = args.encoding.is_some()
-            || args.delimiter.is_some()
-            || args.quoting.is_some()
-            || args.quote_char != "\"";
-        let explicit_format = args.format;
-        #[cfg(feature = "elasticsearch")]
-        let explicit_format = if target.elastic_context().is_some() {
-            Some(InputFormat::Elasticsearch)
-        } else {
-            explicit_format
-        };
-        if explicit_format.is_some_and(format_rejects_delimited_options)
-            && delimited_option_selected
-        {
-            return Err(CliError::IncompatibleOptions {
-                format: explicit_format.expect("checked format"),
-                option: "delimited parsing options",
-            });
-        }
-        if args.json_path.is_some()
-            && (explicit_format == Some(InputFormat::Delimited) || delimited_option_selected)
-        {
-            return Err(CliError::IncompatibleOptions {
-                format: InputFormat::Delimited,
-                option: "--json-path",
-            });
-        }
-        if matches!(
-            explicit_format,
-            Some(InputFormat::Delimited | InputFormat::Ndjson)
-        ) && matches!(
-            args.object_mode,
-            Some(ObjectMode::Record | ObjectMode::Entries)
-        ) {
-            return Err(CliError::IncompatibleOptions {
-                format: explicit_format.expect("checked format"),
-                option: "--object-mode",
-            });
-        }
-        #[cfg(any(feature = "sqlite", feature = "elasticsearch"))]
-        if args.table.is_some()
-            && matches!(
-                explicit_format,
-                Some(
-                    InputFormat::Delimited
-                        | InputFormat::Json
-                        | InputFormat::Ndjson
-                        | InputFormat::Toon
-                )
-            )
-        {
-            return Err(CliError::IncompatibleOptions {
-                format: explicit_format.expect("checked format"),
-                option: "--table",
-            });
-        }
-        #[cfg(any(feature = "sqlite", feature = "elasticsearch"))]
-        if args.query.is_some()
-            && matches!(
-                explicit_format,
-                Some(
-                    InputFormat::Delimited
-                        | InputFormat::Json
-                        | InputFormat::Ndjson
-                        | InputFormat::Toon
-                )
-            )
-        {
-            return Err(CliError::IncompatibleOptions {
-                format: explicit_format.expect("checked format"),
-                option: "--query",
-            });
-        }
+        let resolved_cli_format = resolve_cli_format(
+            &args,
+            #[cfg(feature = "elasticsearch")]
+            &target,
+        )?;
         #[cfg(any(feature = "sqlite", feature = "elasticsearch"))]
         let table = target
             .elastic_context()
@@ -422,11 +442,6 @@ impl Config {
         let native_query = args.query;
         #[cfg(not(any(feature = "sqlite", feature = "elasticsearch")))]
         let native_query = None;
-        // Explicit delimited parsing options must outrank a saved structured
-        // format. Keep the format automatic so SQLite signatures still win
-        // during source probing.
-        let resolved_cli_format =
-            explicit_format.or_else(|| delimited_option_selected.then_some(InputFormat::Auto));
         Ok(Self {
             target,
             interactive: args.interactive,
@@ -649,7 +664,10 @@ fn parse_byte_char(value: &str) -> Result<u8, CliError> {
 fn parse_ascii_char(value: &str, what: &'static str) -> Result<u8, CliError> {
     let ch = parse_char(value, what)?;
     if ch.is_ascii() {
-        Ok(ch as u8)
+        u8::try_from(ch).map_err(|_| CliError::InvalidChar {
+            what,
+            value: value.to_owned(),
+        })
     } else {
         Err(CliError::InvalidChar {
             what,
@@ -986,6 +1004,8 @@ mod tests {
     fn help_documents_preview_shortcuts() {
         let help = Args::command().render_long_help().to_string();
         assert!(help.contains("--preview <TOP_LINES>"));
+        assert!(help.contains("Preview TOP_LINES"));
+        assert!(help.contains("limited to TOP_LINES"));
         assert!(help.contains("--table-color[=<TOP_LINES>]"));
     }
 

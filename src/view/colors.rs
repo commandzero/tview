@@ -41,7 +41,7 @@ impl TableView {
                 raw,
                 rendered,
             ),
-            search_match: self.search_matches_cell(raw, rendered, query),
+            search_match: Self::search_matches_cell(raw, rendered, query),
         }
     }
 
@@ -125,8 +125,9 @@ impl TableView {
                     None
                 };
                 let identifier_indexes = if demand.identifiers {
-                    exact_profile
-                        .map(|profile| {
+                    exact_profile.map_or_else(
+                        || self.identifier_indexes(source_column),
+                        |profile| {
                             profile
                                 .identifiers
                                 .iter()
@@ -134,8 +135,8 @@ impl TableView {
                                 .enumerate()
                                 .map(|(index, value)| (value, index))
                                 .collect()
-                        })
-                        .unwrap_or_else(|| self.identifier_indexes(source_column))
+                        },
+                    )
                 } else {
                     BTreeMap::new()
                 };

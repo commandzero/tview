@@ -65,9 +65,9 @@ impl TableView {
             definition,
         );
         settings.gap = self.column_gap;
-        settings.hidden = self.hidden_columns.clone();
-        settings.filters = self.filters.clone();
-        settings.sorts = self.sort_keys.clone();
+        settings.hidden.clone_from(&self.hidden_columns);
+        settings.filters.clone_from(&self.filters);
+        settings.sorts.clone_from(&self.sort_keys);
         settings.numeric_requested = settings
             .filters
             .iter()
@@ -90,11 +90,10 @@ impl TableView {
         self.apply_projection_layout(&mut settings);
         #[cfg(feature = "saved-views")]
         {
-            settings.binding = self.saved_binding.clone();
-            settings.numeric_requested |= settings
-                .binding
-                .as_ref()
-                .is_some_and(|binding| binding.has_pending_numeric_filters());
+            settings.binding.clone_from(&self.saved_binding);
+            settings.numeric_requested |= settings.binding.as_ref().is_some_and(
+                super::super::saved_views::binding::SavedViewBinding::has_pending_numeric_filters,
+            );
             settings.saved_widths.extend(
                 self.saved_column_widths
                     .iter()

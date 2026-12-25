@@ -30,12 +30,11 @@ pub struct ElasticContextTarget {
 }
 
 impl ElasticContextTarget {
-    fn from_cli_value(value: &str) -> Self {
-        let (reference, suffix) = value.split_once("://").expect("reserved context delimiter");
-        let reference = reference
-            .strip_suffix(".es")
-            .map(|prefix| format!("{prefix}.elasticsearch"))
-            .unwrap_or_else(|| reference.to_owned());
+    fn from_parts(reference: &str, suffix: &str) -> Self {
+        let reference = reference.strip_suffix(".es").map_or_else(
+            || reference.to_owned(),
+            |prefix| format!("{prefix}.elasticsearch"),
+        );
         Self {
             reference,
             table: (!suffix.is_empty()).then(|| suffix.to_owned()),
@@ -44,14 +43,18 @@ impl ElasticContextTarget {
         }
     }
 
+    #[must_use]
     pub fn reference(&self) -> &str {
         &self.reference
     }
 
+    #[must_use]
     pub fn table(&self) -> Option<&str> {
         self.table.as_deref()
     }
 
+    /// # Errors
+    /// Returns an error if the context reference or table suffix is invalid.
     pub fn validate(&self) -> anyhow::Result<()> {
         let reference = self
             .reference
@@ -77,6 +80,7 @@ impl ElasticContextTarget {
         Ok(())
     }
 
+    #[must_use]
     pub fn safe_identity(&self) -> String {
         format!("{}://{}", self.reference, self.table().unwrap_or(""))
     }
@@ -94,14 +98,11 @@ impl ElasticContextTarget {
         let mut filename = String::with_capacity(capacity);
         // Escape the marker itself and use lowercase ASCII only: identities
         // remain distinct even on case-folding or Unicode-normalizing filesystems.
-        const HEX: &[u8; 16] = b"0123456789abcdef";
         for byte in parts.iter().flat_map(|part| part.bytes()) {
             if is_literal(byte) {
                 filename.push(char::from(byte));
             } else {
-                filename.push('_');
-                filename.push(char::from(HEX[usize::from(byte >> 4)]));
-                filename.push(char::from(HEX[usize::from(byte & 0x0f)]));
+                crate::append_format(&mut filename, format_args!("_{byte:02x}"));
             }
         }
         filename
@@ -115,6 +116,13 @@ impl ElasticContextTarget {
     }
 }
 
+#[cfg_attr(
+    feature = "elasticsearch",
+    expect(
+        clippy::missing_fields_in_debug,
+        reason = "Debug output intentionally excludes cached connections and credentials."
+    )
+)]
 impl fmt::Debug for ElasticContextTarget {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -138,8 +146,10 @@ impl SourceTarget {
         if value == "-" {
             return Self::Stdin;
         }
-        if value.starts_with('.') && value.contains("://") {
-            return Self::ElasticContext(ElasticContextTarget::from_cli_value(value));
+        if let Some((reference, suffix)) =
+            value.split_once("://").filter(|_| value.starts_with('.'))
+        {
+            return Self::ElasticContext(ElasticContextTarget::from_parts(reference, suffix));
         }
         if is_windows_drive_path(value) {
             return Self::Path(PathBuf::from(value));
@@ -147,14 +157,13 @@ impl SourceTarget {
         match Url::parse(value) {
             Ok(url) if url.scheme() == "file" => url
                 .to_file_path()
-                .map(Self::Path)
-                .unwrap_or_else(|_| Self::Path(PathBuf::from(value))),
+                .map_or_else(|()| Self::Path(PathBuf::from(value)), Self::Path),
             Ok(url) if url.host_str().is_some() || value.contains("://") => Self::Url(url),
-            Ok(_) => Self::Path(PathBuf::from(value)),
-            Err(_) => Self::Path(PathBuf::from(value)),
+            Ok(_) | Err(_) => Self::Path(PathBuf::from(value)),
         }
     }
 
+    #[must_use]
     pub fn display_name(&self) -> String {
         match self {
             Self::Path(path) => path
@@ -167,18 +176,22 @@ impl SourceTarget {
         }
     }
 
+    #[must_use]
     pub fn is_seekable(&self) -> bool {
         matches!(self, Self::Path(_))
     }
 
+    #[must_use]
     pub fn is_stdin(&self) -> bool {
         matches!(self, Self::Stdin | Self::StreamingStdin(_))
     }
 
+    #[must_use]
     pub fn is_streaming(&self) -> bool {
         matches!(self, Self::StreamingStdin(_))
     }
 
+    #[must_use]
     pub fn as_path(&self) -> Option<&std::path::Path> {
         match self {
             Self::Path(path) => Some(path),
@@ -186,6 +199,7 @@ impl SourceTarget {
         }
     }
 
+    #[must_use]
     pub fn as_url(&self) -> Option<&Url> {
         match self {
             Self::Url(url) => Some(url),
@@ -193,6 +207,7 @@ impl SourceTarget {
         }
     }
 
+    #[must_use]
     pub fn elastic_context(&self) -> Option<&ElasticContextTarget> {
         match self {
             Self::ElasticContext(target) => Some(target),
@@ -203,6 +218,7 @@ impl SourceTarget {
     /// A stable, non-secret representation suitable for diagnostics and
     /// saved-view matching. Query strings and fragments are intentionally
     /// omitted because endpoint URLs must not become a credential channel.
+    #[must_use]
     pub fn safe_identity(&self) -> String {
         match self {
             Self::Path(path) => path.to_string_lossy().into_owned(),
@@ -224,6 +240,7 @@ impl SourceTarget {
     /// canonical `safe_identity()` instead, preserving the literal selector.
     /// Remote targets retain the complete non-secret endpoint rather than only
     /// its final path segment so clusters on different hosts do not collide.
+    #[must_use]
     pub fn saved_view_filename(&self) -> String {
         match self {
             Self::Path(path) => path
@@ -254,7 +271,7 @@ impl SourceTarget {
 
 fn is_windows_drive_path(value: &str) -> bool {
     let bytes = value.as_bytes();
-    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    matches!(bytes, [drive, b':', ..] if drive.is_ascii_alphabetic())
 }
 
 impl fmt::Display for SourceTarget {
@@ -271,12 +288,16 @@ impl FromStr for SourceTarget {
     }
 }
 
+/// # Errors
+/// Returns an error if reading standard input fails.
 pub fn read_stdin() -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     io::stdin().read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
+/// # Errors
+/// Returns an error if the source is unsupported or cannot be read.
 pub fn read_source(source: &InputSource) -> io::Result<Vec<u8>> {
     match source {
         InputSource::Path(path) => std::fs::read(path),
@@ -329,6 +350,8 @@ impl PartialEq for StreamingInput {
 impl Eq for StreamingInput {}
 
 impl StreamingInput {
+    /// # Errors
+    /// Returns an error if the stream reader reports a failure or the shared state is poisoned.
     pub fn snapshot(&self, wait_for_completion: bool) -> io::Result<StreamSnapshot> {
         let mut state = self
             .inner
@@ -351,6 +374,8 @@ impl StreamingInput {
         })
     }
 
+    /// # Errors
+    /// Returns an error if the stream fails while collecting the delimited sample.
     pub fn wait_for_delimited_sample(&self) -> io::Result<()> {
         let mut state = self
             .inner
@@ -359,7 +384,12 @@ impl StreamingInput {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         while !state.complete
             && state.bytes.len() < 64 * 1024
-            && state.bytes.iter().filter(|byte| **byte == b'\n').count() < 2
+            && state
+                .bytes
+                .iter()
+                .filter(|byte| **byte == b'\n')
+                .nth(1)
+                .is_none()
         {
             state = self
                 .inner
@@ -374,6 +404,8 @@ impl StreamingInput {
         }
     }
 
+    /// # Errors
+    /// Returns an error if the stream fails while collecting the format probe.
     pub fn wait_for_probe_sample(&self) -> io::Result<()> {
         let mut state = self
             .inner
@@ -432,19 +464,21 @@ fn probe_sample_ready(bytes: &[u8]) -> bool {
         .copied()
         .find(|byte| !byte.is_ascii_whitespace());
     let last_index = bytes.iter().rposition(|byte| !byte.is_ascii_whitespace());
-    let last = last_index.map(|index| bytes[index]);
+    let last = last_index.and_then(|index| bytes.get(index)).copied();
     let trailing_has_newline = last_index
-        .map(|index| bytes[index + 1..].contains(&b'\n'))
-        .unwrap_or(false);
+        .and_then(|index| bytes.get(index..))
+        .is_some_and(|tail| tail.contains(&b'\n'));
     first == Some(b'[')
-        || bytes.iter().filter(|byte| **byte == b'\n').count() >= 2
+        || bytes.iter().filter(|byte| **byte == b'\n').nth(1).is_some()
         || (first == Some(b'{') && last == Some(b'}') && !trailing_has_newline)
 }
 
+#[must_use]
 pub fn stream_stdin_for_interactive() -> InputSource {
     stream_reader_for_interactive(Box::new(io::stdin()))
 }
 
+#[must_use]
 pub fn stream_reader_for_interactive(mut reader: Box<dyn Read + Send>) -> InputSource {
     let input = StreamingInput {
         inner: Arc::new(StreamingInner::default()),
@@ -470,7 +504,7 @@ pub fn stream_reader_for_interactive(mut reader: Box<dyn Read + Send>) -> InputS
                         .state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    state.bytes.extend_from_slice(&chunk[..count]);
+                    state.bytes.extend_from_slice(chunk.split_at(count).0);
                     worker_input.inner.changed.notify_all();
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}

@@ -10,8 +10,9 @@ impl TableView {
             return self
                 .query_store
                 .as_ref()
-                .map(|store| store.0.borrow().row_count())
-                .unwrap_or(RowCount::Exact(self.rows.len()));
+                .map_or(RowCount::Exact(self.rows.len()), |store| {
+                    store.0.borrow().row_count()
+                });
         }
         self.source_store
             .as_ref()
@@ -24,6 +25,8 @@ impl TableView {
             .unwrap_or(RowCount::Exact(self.rows.len()))
     }
 
+    /// # Errors
+    /// Returns an error if indexing rows or applying a schema change fails.
     pub fn ensure_source_indexed_through(&mut self, row: usize) -> anyhow::Result<RowCount> {
         if let Some(source) = &self.source_store {
             return Ok(source.row_count());
@@ -46,11 +49,11 @@ impl TableView {
         if self.view_transform_is_active() && !loading_query_result {
             return Ok(self.row_count_state());
         }
-        self.append_indexed_rows(appended, previous_len);
+        self.append_indexed_rows(&appended, previous_len);
         Ok(progress.row_count)
     }
 
-    fn append_indexed_rows(&mut self, appended: Vec<Row>, previous_len: usize) {
+    fn append_indexed_rows(&mut self, appended: &[Row], previous_len: usize) {
         for row in appended {
             self.append_source_row(row);
         }
@@ -63,7 +66,7 @@ impl TableView {
         }
     }
 
-    pub(super) fn append_source_row(&mut self, row: Row) {
+    pub(super) fn append_source_row(&mut self, row: &Row) {
         self.row_ids.push(row.id);
         let mut cells = row.display_cells();
         cells.resize(self.source_column_count(), String::new());

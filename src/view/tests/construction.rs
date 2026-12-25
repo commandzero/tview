@@ -18,7 +18,7 @@ fn source_column_name_for_id_preserves_duplicate_relation_occurrences() {
                 source_identity: ColumnSourceIdentity::RelationColumn {
                     relation: "duplicates".to_owned(),
                     name: "value".to_owned(),
-                    ordinal: ordinal as usize,
+                    ordinal: usize::try_from(ordinal).unwrap(),
                 },
                 display_name: "value".to_owned(),
                 source_declared_type: None,

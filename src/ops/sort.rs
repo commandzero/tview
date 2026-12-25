@@ -135,7 +135,11 @@ fn parse_iso8601_key(value: &str) -> Option<i64> {
     };
 
     let days = days_from_civil(year, month, day)?;
-    Some(days * 86_400 + hour * 3_600 + minute * 60 + second - offset_seconds)
+    days.checked_mul(86_400)?
+        .checked_add(hour.checked_mul(3_600)?)?
+        .checked_add(minute.checked_mul(60)?)?
+        .checked_add(second)?
+        .checked_sub(offset_seconds)
 }
 
 #[cfg(feature = "saved-views")]
@@ -177,21 +181,28 @@ fn parse_timezone_offset(value: &str) -> Option<i64> {
     let mut parts = value.split(':');
     let hours = parts.next()?.parse::<i64>().ok()?;
     let minutes = parts.next().unwrap_or("0").parse::<i64>().ok()?;
-    Some(sign * (hours * 3_600 + minutes * 60))
+    hours
+        .checked_mul(3_600)?
+        .checked_add(minutes.checked_mul(60)?)?
+        .checked_mul(sign)
 }
 
 #[cfg(feature = "saved-views")]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "An i32 year spans fewer than 8e11 days. Month and day are bounded below, and all intermediates use i64."
+)]
 fn days_from_civil(year: i32, month: u32, day: u32) -> Option<i64> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
-    let year = year - i32::from(month <= 2);
+    let year = i64::from(year) - i64::from(month <= 2);
     let era = if year >= 0 { year } else { year - 399 } / 400;
     let yoe = year - era * 400;
-    let month = month as i32;
-    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day as i32 - 1;
+    let month = i64::from(month);
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some((era * 146_097 + doe - 719_468) as i64)
+    Some(era * 146_097 + doe - 719_468)
 }
 
 #[cfg(feature = "saved-views")]
@@ -206,13 +217,7 @@ fn parse_semver_key(value: &str) -> Option<semver::Version> {
 #[cfg(feature = "saved-views")]
 fn parse_ip_key(value: &str) -> Option<[u8; 16]> {
     match value.trim().parse::<std::net::IpAddr>().ok()? {
-        std::net::IpAddr::V4(addr) => {
-            let mut bytes = [0; 16];
-            bytes[10] = 0xff;
-            bytes[11] = 0xff;
-            bytes[12..].copy_from_slice(&addr.octets());
-            Some(bytes)
-        }
+        std::net::IpAddr::V4(addr) => Some(addr.to_ipv6_mapped().octets()),
         std::net::IpAddr::V6(addr) => Some(addr.octets()),
     }
 }
@@ -322,6 +327,13 @@ fn compare_numeric_parts(left: &[u64], right: &[u64]) -> Ordering {
     Ordering::Equal
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation,
+    clippy::as_conversions,
+    reason = "Preserve numeric sort semantics: nonnegative integral scalars compare as u64 (including the rounded upper endpoint), fractional values compare at f64 precision."
+)]
 fn compare_parts_to_scalar(parts: &[u64], scalar: f64) -> Ordering {
     if scalar.is_finite() && scalar >= 0.0 && scalar.fract() == 0.0 && scalar <= u64::MAX as f64 {
         return compare_numeric_parts(parts, &[scalar as u64]);
@@ -710,6 +722,21 @@ impl NaturalToken {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "saved-views")]
+    #[test]
+    fn date_keys_handle_offsets_and_reject_overflow() {
+        assert_eq!(super::parse_iso8601_key("1970-01-01T01:30+01:30"), Some(0));
+        assert_eq!(super::parse_iso8601_key("1969-12-31T23:59:59Z"), Some(-1));
+        assert_eq!(
+            super::parse_iso8601_key("1970-01-01T9223372036854775807:00"),
+            None
+        );
+        assert_eq!(
+            super::parse_iso8601_key("1970-01-01T00:00+9223372036854775807"),
+            None
+        );
+    }
+
     use super::*;
 
     #[test]

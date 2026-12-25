@@ -145,7 +145,7 @@ pub struct ResolvedColumnView {
     pub view: ColumnView,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SavedViewSelection<'a> {
     Auto {
         input_path: &'a Path,
@@ -434,6 +434,8 @@ struct RawSavedSourceSort {
     direction: String,
 }
 
+/// # Errors
+/// Returns an error if the YAML cannot be decoded as a saved view.
 pub fn parse_saved_view_yaml(input: &str) -> Result<ValidatedSavedView, SavedViewParseError> {
     let raw: RawSavedView =
         yaml_serde::from_str(input).map_err(|err| SavedViewParseError::Yaml(err.to_string()))?;
@@ -454,6 +456,7 @@ fn posix_config_dir() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
 }
 
+#[must_use]
 pub fn discover_saved_views(config_root: Option<&Path>) -> SavedViewDiscovery {
     let Some(view_dir) = saved_view_dir(config_root) else {
         return SavedViewDiscovery::default();
@@ -502,8 +505,7 @@ pub fn discover_saved_views_in_dir(view_dir: &Path) -> SavedViewDiscovery {
             discovery.warnings.push(warning(
                 path.display().to_string(),
                 format!(
-                    "duplicate saved view '{}': .yml takes precedence over .yaml; otherwise the first path in lexical order wins",
-                    canonical_name
+                    "duplicate saved view '{canonical_name}': .yml takes precedence over .yaml; otherwise the first path in lexical order wins"
                 ),
             ));
             continue;
@@ -530,6 +532,7 @@ pub fn discover_saved_views_in_dir(view_dir: &Path) -> SavedViewDiscovery {
     discovery
 }
 
+#[must_use]
 pub fn select_saved_view<'a>(
     views: &'a [SavedViewFile],
     selection: SavedViewSelection<'_>,
@@ -578,6 +581,8 @@ pub fn select_saved_view<'a>(
     Some(SelectedSavedView { view, warnings })
 }
 /// Discover and select once, retaining only the selected validated document.
+/// # Errors
+/// Returns an error if the requested view cannot be selected.
 pub fn prepare_saved_view(
     selection: Option<SavedViewSelection<'_>>,
     input_path: &Path,
@@ -608,14 +613,16 @@ pub fn prepare_saved_view(
         SavedViewSelection::Force { name } => Some(*name),
         SavedViewSelection::Auto { .. } | SavedViewSelection::AutoSource { .. } => None,
     };
-    let selected = select_saved_view(&discovery.views, selection).map(|selected| {
-        let index = discovery
-            .views
-            .iter()
-            .position(|candidate| std::ptr::eq(candidate, selected.view))
-            .expect("selected candidate belongs to discovery");
-        (index, selected.warnings)
-    });
+    let selected = select_saved_view(&discovery.views, selection)
+        .map(|selected| {
+            let index = discovery
+                .views
+                .iter()
+                .position(|candidate| std::ptr::eq(candidate, selected.view))
+                .ok_or_else(|| "selected saved view was not found in discovery".to_owned())?;
+            Ok::<_, String>((index, selected.warnings))
+        })
+        .transpose()?;
     if selected.is_none() {
         if let Some(name) = forced_name {
             return Err(format!(
@@ -642,6 +649,7 @@ pub fn prepare_saved_view(
     })
 }
 
+#[must_use]
 pub fn normalize_view_name(name: &str) -> String {
     let path = Path::new(name);
     match path.extension().and_then(|extension| extension.to_str()) {
@@ -654,64 +662,12 @@ pub fn normalize_view_name(name: &str) -> String {
     }
 }
 
-fn validate_raw_view(raw: RawSavedView) -> ValidatedSavedView {
-    let mut warnings = Vec::new();
-    let format = raw.source.format.and_then(|value| match value.parse() {
-        Ok(value) => Some(value),
-        Err(_) => {
-            warnings.push(warning(
-                "source.format",
-                format!("unknown input format '{value}'"),
-            ));
-            None
-        }
-    });
-    let json_path = raw.source.json_path.and_then(|value| match value.parse() {
-        Ok(value) => Some(value),
-        Err(_) => {
-            warnings.push(warning(
-                "source.json_path",
-                format!("invalid RFC 6901 JSON Pointer '{value}'"),
-            ));
-            None
-        }
-    });
-    let mut object_mode = raw
-        .source
-        .object_mode
-        .and_then(|value| match value.parse() {
-            Ok(value) => Some(value),
-            Err(_) => {
-                warnings.push(warning(
-                    "source.object_mode",
-                    format!("unknown object mode '{value}'"),
-                ));
-                None
-            }
-        });
-    if matches!(format, Some(InputFormat::Delimited | InputFormat::Ndjson))
-        && matches!(object_mode, Some(ObjectMode::Record | ObjectMode::Entries))
-    {
-        warnings.push(warning(
-            "source.object_mode",
-            "object mode is incompatible with the selected row-stream format",
-        ));
-        object_mode = None;
-    }
-    let schema_scan = raw
-        .source
-        .schema_scan
-        .and_then(|value| match value.parse() {
-            Ok(value) => Some(value),
-            Err(_) => {
-                warnings.push(warning(
-                    "source.schema_scan",
-                    format!("unknown schema scan policy '{value}'"),
-                ));
-                None
-            }
-        });
-    let table = raw.source.table.and_then(|value| {
+fn validate_relation_selection(
+    table: Option<String>,
+    query: Option<String>,
+    warnings: &mut Vec<SavedViewWarning>,
+) -> (Option<String>, Option<String>) {
+    let table = table.and_then(|value| {
         if value.is_empty() {
             warnings.push(warning("source.table", "table cannot be empty"));
             None
@@ -719,7 +675,7 @@ fn validate_raw_view(raw: RawSavedView) -> ValidatedSavedView {
             Some(value)
         }
     });
-    let query = raw.source.query.and_then(|value| {
+    let query = query.and_then(|value| {
         if value.trim().is_empty() {
             warnings.push(warning("source.query", "query cannot be empty"));
             None
@@ -730,7 +686,68 @@ fn validate_raw_view(raw: RawSavedView) -> ValidatedSavedView {
     if table.is_some() && query.is_some() {
         warnings.push(warning("source", "table and query are mutually exclusive"));
     }
-    let limit = raw.source.limit.and_then(|value| {
+    (table, query)
+}
+
+fn validate_source(
+    raw: RawSavedSourceConfig,
+    warnings: &mut Vec<SavedViewWarning>,
+) -> SavedSourceConfig {
+    let format = raw.format.and_then(|value| {
+        if let Ok(value) = value.parse() {
+            Some(value)
+        } else {
+            warnings.push(warning(
+                "source.format",
+                format!("unknown input format '{value}'"),
+            ));
+            None
+        }
+    });
+    let json_path = raw.json_path.and_then(|value| {
+        if let Ok(value) = value.parse() {
+            Some(value)
+        } else {
+            warnings.push(warning(
+                "source.json_path",
+                format!("invalid RFC 6901 JSON Pointer '{value}'"),
+            ));
+            None
+        }
+    });
+    let mut object_mode = raw.object_mode.and_then(|value| {
+        if let Ok(value) = value.parse() {
+            Some(value)
+        } else {
+            warnings.push(warning(
+                "source.object_mode",
+                format!("unknown object mode '{value}'"),
+            ));
+            None
+        }
+    });
+    if matches!(format, Some(InputFormat::Delimited | InputFormat::Ndjson))
+        && matches!(object_mode, Some(ObjectMode::Record | ObjectMode::Entries))
+    {
+        warnings.push(warning(
+            "source.object_mode",
+            "object mode is incompatible with the selected row-stream format",
+        ));
+        object_mode = None;
+    }
+    let schema_scan = raw.schema_scan.and_then(|value| {
+        if let Ok(value) = value.parse() {
+            Some(value)
+        } else {
+            warnings.push(warning(
+                "source.schema_scan",
+                format!("unknown schema scan policy '{value}'"),
+            ));
+            None
+        }
+    });
+    let (table, query) = validate_relation_selection(raw.table, raw.query, warnings);
+    let limit = raw.limit.and_then(|value| {
         if value == 0 {
             warnings.push(warning("source.limit", "limit must be greater than zero"));
             None
@@ -739,17 +756,31 @@ fn validate_raw_view(raw: RawSavedView) -> ValidatedSavedView {
         }
     });
     let source_filters = raw
-        .source
         .filters
         .into_iter()
-        .filter_map(|filter| validate_source_filter(filter, &mut warnings))
+        .filter_map(|filter| validate_source_filter(filter, warnings))
         .collect();
     let source_sort = raw
-        .source
         .sort
         .into_iter()
-        .filter_map(|sort| validate_source_sort(sort, &mut warnings))
+        .filter_map(|sort| validate_source_sort(sort, warnings))
         .collect();
+    SavedSourceConfig {
+        format,
+        json_path,
+        object_mode,
+        schema_scan,
+        table,
+        query,
+        limit,
+        filters: source_filters,
+        sort: source_sort,
+    }
+}
+
+fn validate_raw_view(raw: RawSavedView) -> ValidatedSavedView {
+    let mut warnings = Vec::new();
+    let source = validate_source(raw.source, &mut warnings);
     let nulls = raw.view.nulls.and_then(|value| {
         parse_null_placement(&value).or_else(|| {
             warnings.push(warning(
@@ -806,17 +837,7 @@ fn validate_raw_view(raw: RawSavedView) -> ValidatedSavedView {
         view: SavedView {
             name: raw.name,
             filenames,
-            source: SavedSourceConfig {
-                format,
-                json_path,
-                object_mode,
-                schema_scan,
-                table,
-                query,
-                limit,
-                filters: source_filters,
-                sort: source_sort,
-            },
+            source,
             view: SavedViewConfig {
                 locale,
                 nulls,
@@ -1044,23 +1065,30 @@ fn validate_glob_pattern(raw: &str) -> Result<(), &'static str> {
     }
 }
 
+fn valid_column_key(key: &str, warnings: &mut Vec<SavedViewWarning>) -> bool {
+    if key.is_empty() {
+        warnings.push(warning("view.columns", "empty column key ignored"));
+        return false;
+    }
+    if is_wildcard_pattern(key) {
+        if let Err(message) = validate_glob_pattern(key) {
+            warnings.push(warning(
+                format!("view.columns.{key}"),
+                format!("invalid wildcard column key: {message}"),
+            ));
+            return false;
+        }
+    }
+    true
+}
+
 fn validate_column(
     key: String,
     raw: RawColumnView,
     warnings: &mut Vec<SavedViewWarning>,
 ) -> Option<(String, ColumnView)> {
-    if key.is_empty() {
-        warnings.push(warning("view.columns", "empty column key ignored"));
+    if !valid_column_key(&key, warnings) {
         return None;
-    }
-    if is_wildcard_pattern(&key) {
-        if let Err(message) = validate_glob_pattern(&key) {
-            warnings.push(warning(
-                format!("view.columns.{key}"),
-                format!("invalid wildcard column key: {message}"),
-            ));
-            return None;
-        }
     }
     let field = |name: &str| format!("view.columns.{key}.{name}");
     let column_type = raw.column_type.and_then(|value| {
@@ -1162,10 +1190,15 @@ fn validate_color_rule(
     field: &str,
     warnings: &mut Vec<SavedViewWarning>,
 ) -> Option<ConditionalColorRule> {
-    let count = usize::from(raw.gradient.is_some())
-        + usize::from(raw.match_rule.is_some())
-        + usize::from(raw.range.is_some())
-        + usize::from(raw.identifiers.is_some());
+    let count = [
+        raw.gradient.is_some(),
+        raw.match_rule.is_some(),
+        raw.range.is_some(),
+        raw.identifiers.is_some(),
+    ]
+    .into_iter()
+    .filter(|&present| present)
+    .count();
     if count != 1 {
         warnings.push(warning(
             field,
@@ -1182,7 +1215,7 @@ fn validate_color_rule(
     if let Some(rule) = raw.identifiers {
         return validate_identifier_rule(rule, &format!("{field}.identifiers"), warnings);
     }
-    validate_gradient_rule(raw.gradient.expect("count checked"), field, warnings)
+    validate_gradient_rule(raw.gradient?, field, warnings)
 }
 
 fn validate_match_rule(
@@ -1288,9 +1321,9 @@ fn range_entry_from_expression(
         gte: None,
         color,
     };
-    let mut comparisons = 0;
+    let mut has_comparison = false;
     for token in expression.split_whitespace() {
-        comparisons += 1;
+        has_comparison = true;
         let Some((operator, value)) = parse_range_comparison(token) else {
             warnings.push(warning(
                 field,
@@ -1299,11 +1332,10 @@ fn range_entry_from_expression(
             return None;
         };
         let target = match operator {
-            "<" => &mut entry.lt,
-            "<=" => &mut entry.lte,
-            ">" => &mut entry.gt,
-            ">=" => &mut entry.gte,
-            _ => unreachable!("operator checked"),
+            RangeOperator::Less => &mut entry.lt,
+            RangeOperator::AtMost => &mut entry.lte,
+            RangeOperator::Greater => &mut entry.gt,
+            RangeOperator::AtLeast => &mut entry.gte,
         };
         if target.is_some() {
             warnings.push(warning(field, "range comparison has a duplicate bound"));
@@ -1311,21 +1343,40 @@ fn range_entry_from_expression(
         }
         *target = Some(value);
     }
-    if comparisons == 0 {
+    if !has_comparison {
         warnings.push(warning(field, "range comparison is required"));
         return None;
     }
     Some(entry)
 }
 
-fn parse_range_comparison(token: &str) -> Option<(&'static str, f64)> {
+enum RangeOperator {
+    Less,
+    AtMost,
+    Greater,
+    AtLeast,
+}
+
+fn parse_range_comparison(token: &str) -> Option<(RangeOperator, f64)> {
     let token = token.trim();
     let (operator, value) = token
         .strip_prefix("<=")
-        .map(|value| ("<=", value))
-        .or_else(|| token.strip_prefix(">=").map(|value| (">=", value)))
-        .or_else(|| token.strip_prefix('<').map(|value| ("<", value)))
-        .or_else(|| token.strip_prefix('>').map(|value| (">", value)))?;
+        .map(|value| (RangeOperator::AtMost, value))
+        .or_else(|| {
+            token
+                .strip_prefix(">=")
+                .map(|value| (RangeOperator::AtLeast, value))
+        })
+        .or_else(|| {
+            token
+                .strip_prefix('<')
+                .map(|value| (RangeOperator::Less, value))
+        })
+        .or_else(|| {
+            token
+                .strip_prefix('>')
+                .map(|value| (RangeOperator::Greater, value))
+        })?;
     if value.trim() != value || value.is_empty() {
         return None;
     }
@@ -1624,7 +1675,6 @@ fn validate_source_sort(
 
 fn source_filter_value(value: Value) -> Option<SourceFilterValue> {
     match value {
-        Value::Null => None,
         Value::Bool(value) => Some(SourceFilterValue::Boolean(value)),
         Value::Number(value) => value
             .as_i64()
@@ -1779,6 +1829,7 @@ impl SavedView {
         }
     }
 
+    #[must_use]
     pub fn merged_open_options(
         &self,
         defaults: OpenOptions,
@@ -1919,7 +1970,7 @@ view:
     #[test]
     fn parses_nested_source_query_and_view_configuration() {
         let parsed = parse_saved_view_yaml(
-            r#"
+            r"
 name: recent
 filenames: [transactions.db]
 source:
@@ -1947,7 +1998,7 @@ view:
     - column: user
       direction: asc
       kind: natural
-"#,
+",
         )
         .expect("parse");
 
@@ -2002,14 +2053,14 @@ view: {}
     #[test]
     fn saved_table_and_query_conflict_is_reported_without_choosing_one() {
         let parsed = parse_saved_view_yaml(
-            r#"
+            r"
 name: conflict
 filenames: [source]
 source:
   table: logs
   query: FROM logs
 view: {}
-"#,
+",
         )
         .expect("parse conflict");
         assert_eq!(parsed.view.source.table.as_deref(), Some("logs"));
@@ -2029,14 +2080,14 @@ view: {}
     #[test]
     fn feature_disabled_saved_elasticsearch_format_is_compatible_but_unavailable() {
         let parsed = parse_saved_view_yaml(
-            r#"
+            r"
 name: errors
 filenames: [elastic]
 source:
   format: elasticsearch
   query: FROM logs-*
 view: {}
-"#,
+",
         )
         .expect("parse");
         assert_eq!(parsed.view.source.format, None);
@@ -2050,7 +2101,7 @@ view: {}
     #[test]
     fn explicit_null_source_operand_is_rejected_by_runtime_and_schema() {
         let parsed = parse_saved_view_yaml(
-            r#"
+            r"
 name: null-operand
 filenames: [data.csv]
 source:
@@ -2059,7 +2110,7 @@ source:
       operator: equal
       value: null
 view: {}
-"#,
+",
         )
         .expect("parse");
 
@@ -2090,7 +2141,7 @@ view: {}
     #[test]
     fn parses_and_merges_source_label_and_null_options() {
         let parsed = parse_saved_view_yaml(
-            r#"
+            r"
 name: elastic
 filenames: [response.json]
 source:
@@ -2103,7 +2154,7 @@ view:
     /_source/user/email:
       label: User email
       nulls: last
-"#,
+",
         )
         .expect("parse");
 
@@ -2144,14 +2195,14 @@ view:
     #[test]
     fn object_mode_validates_merges_and_warns_for_row_streams() {
         let parsed = parse_saved_view_yaml(
-            r#"
+            r"
 name: keyed
 filenames: [repositories.json]
 source:
   format: json
   object_mode: record
 view: {}
-"#,
+",
         )
         .expect("parse");
         assert!(parsed.warnings.is_empty());
@@ -2289,7 +2340,7 @@ view:
     #[test]
     fn limits_sort_keys_to_three() {
         let parsed = parse_saved_view_yaml(
-            r#"
+            r"
 name: sort
 filenames: [data.csv]
 source: {}
@@ -2299,7 +2350,7 @@ view:
     - { column: b, direction: asc, kind: lexical }
     - { column: c, direction: asc, kind: lexical }
     - { column: d, direction: asc, kind: lexical }
-"#,
+",
         )
         .expect("parse");
 
@@ -2602,7 +2653,7 @@ view:
         use crate::ingest::SourceAdapter;
 
         let parsed = parse_saved_view_yaml(
-            r#"
+            r"
 name: elasticsearch hits
 filenames: [elasticsearch-response.json]
 source:
@@ -2612,7 +2663,7 @@ view:
   columns:
     /_source/user/id:
       label: User ID
-"#,
+",
         )
         .expect("saved view");
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2658,6 +2709,10 @@ view:
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "One YAML document exercises rule ordering and diagnostics together, including invalid adjacent entries."
+    )]
     fn parses_conditional_color_rules_and_warns_for_invalid_rules() {
         let parsed = parse_saved_view_yaml(
             r##"

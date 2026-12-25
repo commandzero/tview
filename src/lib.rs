@@ -14,7 +14,21 @@ pub mod view;
 
 pub(crate) use app::FilterPromptView;
 
+#[expect(
+    clippy::expect_used,
+    reason = "String implements infallible fmt::Write and the built-in formatters used here only propagate writer errors."
+)]
+fn append_format(output: &mut String, args: std::fmt::Arguments<'_>) {
+    use std::fmt::Write;
+    output
+        .write_fmt(args)
+        .expect("writing to String cannot fail");
+}
+
 /// Run the table viewer with the supplied command-line arguments.
+///
+/// # Errors
+/// Returns an error if configuration, source access, terminal interaction, or output fails.
 pub fn run(args: cli::Args) -> anyhow::Result<()> {
     use std::io::IsTerminal;
 
@@ -32,7 +46,7 @@ pub fn run(args: cli::Args) -> anyhow::Result<()> {
     }
     let theme = theme::load_active_theme(None)?;
     match execution {
-        output::ExecutionMode::Batch(format) => app::run_batch(&config, format, theme),
+        output::ExecutionMode::Batch(format) => app::run_batch(&config, format, &theme),
         output::ExecutionMode::Interactive { emit_on_exit } => {
             app::run_terminal(&config, emit_on_exit, theme)
         }

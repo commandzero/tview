@@ -2,6 +2,16 @@
 //! access to its source. Indexing shared store caches may advance; settings and
 //! live viewer state never belong to this selection workspace.
 
+use crate::ops::sort::{
+    infer_numeric_profile_from_values, parse_numeric_scalar, NumericColumnProfile,
+};
+use crate::output::{
+    display_width, freeze_table_cell, OutputRequirements, PreparedCell, PreparedColumn,
+    PreparedOutput,
+};
+use crate::theme::{
+    ColorProfileDemand, ColorProfileScope, ColumnColorProfile, CompiledColumnColors, ResolvedTheme,
+};
 use std::collections::BTreeSet;
 
 use crate::table::{Row, RowCount, RowIndex, SchemaDelta, TableDefinition, TableStore};
@@ -112,147 +122,26 @@ pub(crate) fn select_rows(
         || store
             .active_source_query()
             .is_some_and(|query| !query.filters.is_empty());
-    let mut rows = Vec::new();
-    let mut all_rows = Vec::new();
-    let mut accepted_columns = BTreeSet::new();
-    let mut deferred = Vec::new();
-    let mut matches = 0usize;
-    let mut index = 0usize;
-    let mut more = false;
-    let mut eof = false;
-    let mut replay_truncated = false;
-
-    loop {
-        let progress = if let Some(first) = first_progress.take() {
-            first
-        } else {
-            store.ensure_indexed_through(RowIndex(index))?
-        };
-        let SchemaDelta {
-            added_columns,
-            widened_types,
-            completed,
-        } = progress.schema_delta;
-        if !added_columns.is_empty() || !widened_types.is_empty() || completed {
-            apply_schema_delta(
-                &mut definition,
-                SchemaDelta {
-                    added_columns,
-                    widened_types,
-                    completed,
-                },
-                replay_schema.as_deref_mut(),
-            )?;
-            // The lookahead is evidence of another effective match, not a
-            // second opportunity to change frozen presentation or warnings.
-            if full_traversal || rows.len() < limit || behavior.pending_filters() {
-                behavior.observe(&definition)?;
-            }
-        }
-        if !behavior.pending_filters() && !deferred.is_empty() {
-            for deferred_index in deferred.drain(..) {
-                let row = store
-                    .row(RowIndex(deferred_index))?
-                    .ok_or_else(|| anyhow::anyhow!("indexed deferred row is unavailable"))?;
-                if behavior.accepts(&row) {
-                    more |= record_match(
-                        store,
-                        row,
-                        limit,
-                        full_schema,
-                        &mut rows,
-                        &mut accepted_columns,
-                        &mut matches,
-                    );
-                    if more && !full_traversal {
-                        replay_truncated = true;
-                        break;
-                    }
-                }
-            }
-            if more && !full_traversal {
-                break;
-            }
-        }
-        if !materialize && behavior.pending_filters() {
-            let indexed = match progress.row_count {
-                RowCount::Exact(count) | RowCount::AtLeast(count) => count > index,
-                RowCount::Unknown => store.row(RowIndex(index))?.is_some(),
-            };
-            if !indexed {
-                eof = true;
-                break;
-            }
-            deferred.push(index);
-            index += 1;
-            continue;
-        }
-        let Some(row) = store.row(RowIndex(index))? else {
-            eof = true;
-            break;
-        };
-        if materialize {
-            all_rows.push(row);
-        } else if behavior.accepts(&row) {
-            more |= record_match(
-                store,
-                row,
-                limit,
-                full_schema,
-                &mut rows,
-                &mut accepted_columns,
-                &mut matches,
-            );
-            if more && !full_traversal {
-                break;
-            }
-        }
-        index += 1;
-    }
-
-    if eof && !deferred.is_empty() {
-        behavior.observe(&definition)?;
-        if behavior.pending_filters() {
-            anyhow::bail!("view filters remain unresolved after schema completion");
-        }
-        for deferred_index in deferred {
-            let row = store
-                .row(RowIndex(deferred_index))?
-                .ok_or_else(|| anyhow::anyhow!("indexed deferred row is unavailable"))?;
-            if behavior.accepts(&row) {
-                more |= record_match(
-                    store,
-                    row,
-                    limit,
-                    full_schema,
-                    &mut rows,
-                    &mut accepted_columns,
-                    &mut matches,
-                );
-                if more && !full_traversal {
-                    break;
-                }
-            }
-        }
-    }
-    if materialize {
-        behavior.finish_full_scan(&all_rows, &definition)?;
-        all_rows.retain(|row| behavior.accepts(row));
-        matches = all_rows.len();
-        behavior.sort_accepted(&mut all_rows);
-        // Local filtering precedes exact sorting, then prefix selection.
-        // Full-schema prefixes include omitted matches, but never rejected rows.
-        for row in all_rows {
-            if rows.len() < limit || full_schema {
-                observe_presence(store, &row, &mut accepted_columns);
-            }
-            if rows.len() < limit {
-                rows.push(row);
-            } else {
-                more = true;
-            }
-        }
-    }
+    let RowSelection {
+        rows,
+        mut accepted_columns,
+        matches,
+        index,
+        more,
+        eof,
+        replay_truncated,
+    } = scan_selection(
+        store,
+        &mut definition,
+        behavior,
+        replay_schema,
+        first_progress,
+        SelectionPlan {
+            limit,
+            full_schema,
+            materialize,
+        },
+    )?;
     let empty_source = eof && index == 0;
     if rows.is_empty() && !empty_source && behavior.filters_active() && !source_filters {
         accepted_columns.clear();
@@ -263,14 +152,22 @@ pub(crate) fn select_rows(
     } else if !full_schema {
         // Initial structured fields can belong only to rejected or omitted
         // rows. Only declared delimited/native columns are schema hints.
-        accepted_columns.extend((0..initial_columns).filter(|&column| {
-            !matches!(
-                &definition.columns[column].source_identity,
-                crate::table::ColumnSourceIdentity::StructuredPath(_)
-                    | crate::table::ColumnSourceIdentity::ObjectKey
-                    | crate::table::ColumnSourceIdentity::Positional(_)
-            )
-        }));
+        accepted_columns.extend(
+            definition
+                .columns
+                .iter()
+                .take(initial_columns)
+                .enumerate()
+                .filter(|(_, column)| {
+                    !matches!(
+                        &column.source_identity,
+                        crate::table::ColumnSourceIdentity::StructuredPath(_)
+                            | crate::table::ColumnSourceIdentity::ObjectKey
+                            | crate::table::ColumnSourceIdentity::Positional(_)
+                    )
+                })
+                .map(|(index, _)| index),
+        );
     }
     let remaining = more.then(|| {
         if partial {
@@ -297,27 +194,175 @@ pub(crate) fn select_rows(
     })
 }
 
-/// Returns true when this accepted row confirms an omitted match.
-fn record_match(
-    store: &dyn TableStore,
-    row: Row,
+#[derive(Clone, Copy)]
+struct SelectionPlan {
     limit: usize,
     full_schema: bool,
-    rows: &mut Vec<Row>,
-    accepted_columns: &mut BTreeSet<usize>,
-    matches: &mut usize,
-) -> bool {
-    *matches += 1;
-    if rows.len() < limit {
-        observe_presence(store, &row, accepted_columns);
-        rows.push(row);
-        false
-    } else {
-        if full_schema {
-            observe_presence(store, &row, accepted_columns);
+    materialize: bool,
+}
+
+#[derive(Default)]
+struct RowSelection {
+    rows: Vec<Row>,
+    accepted_columns: BTreeSet<usize>,
+    matches: usize,
+    index: usize,
+    more: bool,
+    eof: bool,
+    replay_truncated: bool,
+}
+
+impl RowSelection {
+    fn record(
+        &mut self,
+        store: &dyn TableStore,
+        row: Row,
+        limit: usize,
+        full_schema: bool,
+    ) -> anyhow::Result<()> {
+        self.matches = crate::table::next_row_index(self.matches)?;
+        if self.rows.len() < limit || full_schema {
+            observe_presence(store, &row, &mut self.accepted_columns);
         }
-        true
+        if self.rows.len() < limit {
+            self.rows.push(row);
+        } else {
+            self.more = true;
+        }
+        Ok(())
     }
+
+    fn replay(
+        &mut self,
+        store: &mut dyn TableStore,
+        behavior: &impl SelectionBehavior,
+        deferred: impl IntoIterator<Item = usize>,
+        limit: usize,
+        full_schema: bool,
+        full_traversal: bool,
+    ) -> anyhow::Result<()> {
+        for index in deferred {
+            let row = store
+                .row(RowIndex(index))?
+                .ok_or_else(|| anyhow::anyhow!("indexed deferred row is unavailable"))?;
+            if behavior.accepts(&row) {
+                self.record(store, row, limit, full_schema)?;
+                if self.more && !full_traversal {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn scan_selection(
+    store: &mut dyn TableStore,
+    definition: &mut TableDefinition,
+    behavior: &mut impl SelectionBehavior,
+    mut replay_schema: Option<&mut SchemaDelta>,
+    mut first_progress: Option<crate::table::IndexProgress>,
+    plan: SelectionPlan,
+) -> anyhow::Result<RowSelection> {
+    let SelectionPlan {
+        limit,
+        full_schema,
+        materialize,
+    } = plan;
+    let full_traversal = materialize || full_schema;
+    let mut selection = RowSelection::default();
+    let mut all_rows = Vec::new();
+    let mut deferred = Vec::new();
+    let mut index = 0usize;
+    let mut eof = false;
+    let mut replay_truncated = false;
+
+    loop {
+        let progress = if let Some(first) = first_progress.take() {
+            first
+        } else {
+            store.ensure_indexed_through(RowIndex(index))?
+        };
+        if !progress.schema_delta.is_empty() {
+            apply_schema_delta(
+                definition,
+                progress.schema_delta,
+                replay_schema.as_deref_mut(),
+            )?;
+            // Lookahead establishes a remainder without altering frozen presentation.
+            if full_traversal || selection.rows.len() < limit || behavior.pending_filters() {
+                behavior.observe(definition)?;
+            }
+        }
+        if !behavior.pending_filters() && !deferred.is_empty() {
+            selection.replay(
+                store,
+                behavior,
+                deferred.drain(..),
+                limit,
+                full_schema,
+                full_traversal,
+            )?;
+            if selection.more && !full_traversal {
+                replay_truncated = true;
+                break;
+            }
+        }
+        if !materialize && behavior.pending_filters() {
+            let indexed = match progress.row_count {
+                RowCount::Exact(count) | RowCount::AtLeast(count) => count > index,
+                RowCount::Unknown => store.row(RowIndex(index))?.is_some(),
+            };
+            if !indexed {
+                eof = true;
+                break;
+            }
+            deferred.push(index);
+            index = crate::table::next_row_index(index)?;
+            continue;
+        }
+        let Some(row) = store.row(RowIndex(index))? else {
+            eof = true;
+            break;
+        };
+        if materialize {
+            all_rows.push(row);
+        } else if behavior.accepts(&row) {
+            selection.record(store, row, limit, full_schema)?;
+            if selection.more && !full_traversal {
+                break;
+            }
+        }
+        index = crate::table::next_row_index(index)?;
+    }
+
+    if eof && !deferred.is_empty() {
+        behavior.observe(definition)?;
+        if behavior.pending_filters() {
+            anyhow::bail!("view filters remain unresolved after schema completion");
+        }
+        selection.replay(
+            store,
+            behavior,
+            deferred,
+            limit,
+            full_schema,
+            full_traversal,
+        )?;
+    }
+    if materialize {
+        behavior.finish_full_scan(&all_rows, definition)?;
+        all_rows.retain(|row| behavior.accepts(row));
+        behavior.sort_accepted(&mut all_rows);
+        // Full-schema prefixes include omitted matches but never rejected rows.
+        for row in all_rows {
+            selection.record(store, row, limit, full_schema)?;
+        }
+    }
+    selection.index = index;
+    selection.eof = eof;
+    selection.replay_truncated = replay_truncated;
+    Ok(selection)
 }
 
 fn observe_presence(store: &dyn TableStore, row: &Row, columns: &mut BTreeSet<usize>) {
@@ -329,6 +374,10 @@ fn observe_presence(store: &dyn TableStore, row: &Row, columns: &mut BTreeSet<us
 }
 
 /// Projection-local saved binding and row evaluation; never a copied viewer.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Sorting, filtering, profile demand and profile completeness are independent and can all be true at once."
+)]
 pub(crate) struct ProjectionSettings {
     pub width: crate::view::ColumnWidthMode,
     pub headers: Vec<String>,
@@ -442,32 +491,11 @@ impl ProjectionSettings {
     }
 
     #[cfg(feature = "saved-views")]
-    fn apply_binding(&mut self, definition: &TableDefinition) {
-        use crate::saved_views::binding::FilterBindingOutcome;
-        use crate::saved_views::FilterKind;
-        let Some(mut binding) = self.binding.take() else {
-            return;
-        };
-        let update = binding.advance(
-            Some(definition),
-            &self.headers,
-            definition.schema_state == crate::table::SchemaState::Complete,
-        );
-        for resolved in update.columns {
-            let column = resolved.column_index;
-            self.display.insert(
-                column,
-                crate::view::render::saved_column(
-                    &resolved.view,
-                    binding.locale(),
-                    self.numeric_columns.contains(&column),
-                ),
-            );
-            self.columns.insert(column, resolved.view);
-        }
-        if let Some(sorts) = update.sorts {
-            self.bound_sorts = Some(sorts);
-        }
+    fn resolve_bound_sorts(
+        &mut self,
+        definition: &TableDefinition,
+        binding: &crate::saved_views::binding::SavedViewBinding,
+    ) {
         if self.numeric_definitive {
             if let Some(sorts) = self.bound_sorts.take() {
                 self.sorts = sorts
@@ -504,6 +532,36 @@ impl ProjectionSettings {
                     .collect();
             }
         }
+    }
+
+    #[cfg(feature = "saved-views")]
+    fn apply_binding(&mut self, definition: &TableDefinition) {
+        use crate::saved_views::binding::FilterBindingOutcome;
+        use crate::saved_views::FilterKind;
+        let Some(mut binding) = self.binding.take() else {
+            return;
+        };
+        let update = binding.advance(
+            Some(definition),
+            &self.headers,
+            definition.schema_state == crate::table::SchemaState::Complete,
+        );
+        for resolved in update.columns {
+            let column = resolved.column_index;
+            self.display.insert(
+                column,
+                crate::view::render::saved_column(
+                    &resolved.view,
+                    binding.locale(),
+                    self.numeric_columns.contains(&column),
+                ),
+            );
+            self.columns.insert(column, resolved.view);
+        }
+        if let Some(sorts) = update.sorts {
+            self.bound_sorts = Some(sorts);
+        }
+        self.resolve_bound_sorts(definition, &binding);
         for filter in update.filters {
             if filter.kind == FilterKind::Numeric && !self.numeric_definitive {
                 use crate::ops::filter::{
@@ -597,7 +655,7 @@ impl SelectionBehavior for ProjectionSettings {
         if self
             .binding
             .as_ref()
-            .is_some_and(|binding| binding.has_pending_filters())
+            .is_some_and(super::saved_views::binding::SavedViewBinding::has_pending_filters)
         {
             return true;
         }
@@ -686,7 +744,7 @@ impl SelectionBehavior for ProjectionSettings {
                 .enumerate()
                 .filter_map(|(column, profile)| {
                     let mut has_number = false;
-                    for row in rows.iter() {
+                    for row in rows {
                         let Some(cell) = row.cells.get(column) else {
                             continue;
                         };
@@ -791,13 +849,6 @@ pub(crate) fn prepare(
     requirements: crate::output::OutputRequirements,
     theme: &crate::theme::ResolvedTheme,
 ) -> anyhow::Result<FrozenProjection> {
-    use crate::ops::sort::{infer_numeric_profile_from_values, parse_numeric_scalar};
-    use crate::output::{
-        display_width, freeze_table_cell, PreparedCell, PreparedColumn, PreparedOutput,
-    };
-    use crate::theme::{
-        ColorProfileDemand, ColorProfileScope, ColumnColorProfile, CompiledColumnColors,
-    };
     let SourceInput {
         store,
         definition,
@@ -815,6 +866,59 @@ pub(crate) fn prepare(
     )?;
     let header_visible = selected.definition.relation.header_visible;
     let table_layout = requirements.stable_widths;
+    let visible = visible_columns(&mut settings, &selected);
+    let profiles = visible_profiles(&settings, &selected, &visible, requirements);
+    let header_style = theme.style("table.header");
+    let cell_style = theme.style("table.cell");
+    let header = prepare_header(&settings, &selected, &visible, table_layout);
+    let numeric_align = numeric_alignment(&selected, &visible, &profiles, table_layout);
+    let typed_extrema = column_extrema(&settings, &selected, &visible, requirements);
+    let mut rendered = render_rows(&settings, selected.rows, &visible, &profiles, requirements)?;
+    if requirements.conditional_styles {
+        apply_colors(
+            &mut rendered,
+            &visible,
+            &profiles,
+            &typed_extrema,
+            &settings,
+            theme,
+            policy,
+        )?;
+    }
+    let mut rows = rendered.cells;
+    if table_layout {
+        for row in &mut rows {
+            for cell in row {
+                cell.text = freeze_table_cell(std::mem::take(&mut cell.text));
+            }
+        }
+    }
+
+    let columns = prepare_columns(
+        &settings,
+        &selected.definition,
+        &visible,
+        &numeric_align,
+        &header,
+        &rows,
+        table_layout,
+    );
+    Ok(FrozenProjection {
+        output: PreparedOutput {
+            header_visible,
+            header,
+            rows,
+            columns,
+            gap: settings.gap,
+            header_style,
+            cell_style,
+        },
+        remaining: selected.remaining,
+        diagnostics: settings.diagnostics,
+    })
+}
+
+fn visible_columns(settings: &mut ProjectionSettings, selected: &SelectedRows) -> Vec<usize> {
     #[cfg(feature = "saved-views")]
     for (&index, config) in &settings.columns {
         if let Some(label) = &config.label {
@@ -857,12 +961,21 @@ pub(crate) fn prepare(
     {
         settings.hidden.clear();
     }
-    let visible = selected
+    selected
         .accepted_columns
         .iter()
         .copied()
         .filter(|index| !settings.hidden.contains(index))
-        .collect::<Vec<_>>();
+        .collect::<Vec<_>>()
+}
+
+fn visible_profiles(
+    settings: &ProjectionSettings,
+    selected: &SelectedRows,
+    visible: &[usize],
+    requirements: OutputRequirements,
+) -> Vec<NumericColumnProfile> {
+    let table_layout = requirements.stable_widths;
     let profile = |column: usize| {
         settings.profiles.get(column).copied().unwrap_or_else(|| {
             infer_numeric_profile_from_values(
@@ -880,7 +993,7 @@ pub(crate) fn prepare(
             )
         })
     };
-    let profiles = visible
+    visible
         .iter()
         .map(|&column| {
             let numeric_format = settings.display.get(&column).is_some_and(|metadata| {
@@ -896,21 +1009,22 @@ pub(crate) fn prepare(
                 settings.profiles.get(column).copied().unwrap_or_default()
             }
         })
-        .collect::<Vec<_>>();
-    // Complete local transforms historically profile their resident, rendered
-    // result. An untransformed complete source uses typed extrema and raw keys.
-    let exact_color_domain = matches!(policy, ProjectionPolicy::Complete)
-        && settings.filters.is_empty()
-        && settings.sorts.is_empty();
-    let header_style = theme.style("table.header");
-    let cell_style = theme.style("table.cell");
-    let header = if header_visible {
+        .collect::<Vec<_>>()
+}
+
+fn prepare_header(
+    settings: &ProjectionSettings,
+    selected: &SelectedRows,
+    visible: &[usize],
+    table_layout: bool,
+) -> Vec<PreparedCell> {
+    if selected.definition.relation.header_visible {
         visible
             .iter()
             .map(|&column| {
                 let text = settings.labels.get(&column).cloned().unwrap_or_else(|| {
                     selected.definition.columns.get(column).map_or_else(
-                        || format!("Column {}", column + 1),
+                        || format!("Column {}", crate::table::one_based(column)),
                         |source| source.display_name.clone(),
                     )
                 });
@@ -926,12 +1040,20 @@ pub(crate) fn prepare(
             .collect()
     } else {
         Vec::new()
-    };
-    let numeric_align = if table_layout {
+    }
+}
+
+fn numeric_alignment(
+    selected: &SelectedRows,
+    visible: &[usize],
+    profiles: &[NumericColumnProfile],
+    table_layout: bool,
+) -> Vec<bool> {
+    if table_layout {
         visible
             .iter()
-            .enumerate()
-            .map(|(position, &column)| {
+            .zip(profiles)
+            .map(|(&column, &profile)| {
                 let mut has_number = false;
                 selected.rows.iter().all(|row| {
                     let Some(cell) = row.cells.get(column) else {
@@ -948,7 +1070,7 @@ pub(crate) fn prepare(
                             let text = raw.trim();
                             if text.is_empty() || crate::ops::sort::is_numeric_placeholder(text) {
                                 true
-                            } else if crate::ops::sort::is_numeric_cell(text, profiles[position]) {
+                            } else if crate::ops::sort::is_numeric_cell(text, profile) {
                                 has_number = true;
                                 true
                             } else {
@@ -956,13 +1078,21 @@ pub(crate) fn prepare(
                             }
                         }
                     }
-                }) && (has_number || profiles[position].is_time())
+                }) && (has_number || profile.is_time())
             })
             .collect::<Vec<_>>()
     } else {
         Vec::new()
-    };
-    let typed_extrema = if requirements.conditional_styles
+    }
+}
+
+fn column_extrema(
+    settings: &ProjectionSettings,
+    selected: &SelectedRows,
+    visible: &[usize],
+    requirements: OutputRequirements,
+) -> Vec<Option<(f64, f64)>> {
+    if requirements.conditional_styles
         && settings
             .colors
             .values()
@@ -982,7 +1112,9 @@ pub(crate) fn prepare(
                     .rows
                     .iter()
                     .filter_map(|row| match row.cells.get(column) {
-                        Some(crate::table::CellValue::Integer(value)) => Some(*value as f64),
+                        Some(crate::table::CellValue::Integer(value)) => {
+                            Some(crate::table::numeric_float(*value))
+                        }
                         Some(crate::table::CellValue::Float(value)) => Some(*value),
                         _ => None,
                     })
@@ -997,8 +1129,23 @@ pub(crate) fn prepare(
             .collect::<Vec<Option<(f64, f64)>>>()
     } else {
         Vec::new()
-    };
-    let mut raw_slot_count = 0;
+    }
+}
+
+struct RenderedRows {
+    cells: Vec<Vec<PreparedCell>>,
+    raw_color_slots: Vec<Option<usize>>,
+    raw_for_colors: Vec<Vec<Option<String>>>,
+}
+
+fn render_rows(
+    settings: &ProjectionSettings,
+    source_rows: Vec<Row>,
+    visible: &[usize],
+    profiles: &[NumericColumnProfile],
+    requirements: OutputRequirements,
+) -> anyhow::Result<RenderedRows> {
+    let mut slots = 0usize..;
     let raw_color_slots = if requirements.conditional_styles {
         visible
             .iter()
@@ -1008,9 +1155,7 @@ pub(crate) fn prepare(
                         metadata.format != crate::view::DisplayFormatMetadata::Plain
                     })
                 {
-                    let slot = raw_slot_count;
-                    raw_slot_count += 1;
-                    Some(slot)
+                    slots.next()
                 } else {
                     None
                 }
@@ -1019,23 +1164,24 @@ pub(crate) fn prepare(
     } else {
         Vec::new()
     };
+    let raw_slot_count = slots.start;
     let mut raw_for_colors = if requirements.conditional_styles {
-        Vec::with_capacity(selected.rows.len())
+        Vec::with_capacity(source_rows.len())
     } else {
         Vec::new()
     };
-    let mut rows: Vec<Vec<PreparedCell>> = Vec::with_capacity(selected.rows.len());
-    for source_row in selected.rows {
+    let mut rows: Vec<Vec<PreparedCell>> = Vec::with_capacity(source_rows.len());
+    for source_row in source_rows {
         let mut source_cells = source_row.cells;
         let mut raw_overrides = vec![None; raw_slot_count];
         let cells: Vec<PreparedCell> =
             visible
                 .iter()
-                .zip(&profiles)
+                .zip(profiles)
                 .enumerate()
                 .map(|(position, (&column, &profile))| {
-                    let value = if column < source_cells.len() {
-                        std::mem::replace(&mut source_cells[column], crate::table::CellValue::Null)
+                    let value = if let Some(cell) = source_cells.get_mut(column) {
+                        std::mem::replace(cell, crate::table::CellValue::Null)
                     } else {
                         crate::table::CellValue::Null
                     };
@@ -1054,117 +1200,159 @@ pub(crate) fn prepare(
                             } else {
                                 if let Some(slot) = raw_color_slots.get(position).copied().flatten()
                                 {
-                                    raw_overrides[slot] = Some(raw);
+                                    *raw_overrides.get_mut(slot).ok_or_else(|| {
+                                        anyhow::anyhow!("invalid raw color slot")
+                                    })? = Some(raw);
                                 }
                                 rendered
                             }
                         }
                         None => raw,
                     };
-                    PreparedCell {
+                    Ok(PreparedCell {
                         text,
                         foreground: None,
-                    }
+                    })
                 })
-                .collect();
+                .collect::<anyhow::Result<_>>()?;
         rows.push(cells);
         if requirements.conditional_styles {
             raw_for_colors.push(raw_overrides);
         }
     }
-    if requirements.conditional_styles {
-        for (visible_column, (&column, &numeric_profile)) in
-            visible.iter().zip(&profiles).enumerate()
-        {
-            let Some(rules) = settings.colors.get(&column) else {
-                continue;
-            };
-            if rules.is_empty() {
-                continue;
-            }
-            let demand = ColorProfileDemand::for_rules(rules);
-            let mut extrema = if exact_color_domain && demand.extrema {
-                typed_extrema[visible_column]
-            } else {
-                None
-            };
-            let mut identifiers = BTreeSet::new();
-            let needs_resident_extrema =
-                demand.extrema && (!exact_color_domain || typed_extrema[visible_column].is_none());
-            if needs_resident_extrema || demand.identifiers {
-                for (index, rendered_row) in rows.iter().enumerate() {
-                    let rendered = &rendered_row[visible_column].text;
-                    let raw = raw_color_slots[visible_column]
-                        .and_then(|slot| raw_for_colors[index][slot].as_deref())
-                        .unwrap_or(rendered);
-                    if needs_resident_extrema {
-                        if let Some(value) = parse_numeric_scalar(raw, numeric_profile)
-                            .filter(|value| value.is_finite())
-                        {
-                            extrema = Some(match extrema {
-                                Some((min, max)) => (min.min(value), max.max(value)),
-                                None => (value, value),
-                            });
-                        }
+    Ok(RenderedRows {
+        cells: rows,
+        raw_color_slots,
+        raw_for_colors,
+    })
+}
+
+fn apply_colors(
+    rendered: &mut RenderedRows,
+    visible: &[usize],
+    profiles: &[NumericColumnProfile],
+    typed_extrema: &[Option<(f64, f64)>],
+    settings: &ProjectionSettings,
+    theme: &ResolvedTheme,
+    policy: ProjectionPolicy,
+) -> anyhow::Result<()> {
+    let RenderedRows {
+        cells: rows,
+        raw_color_slots,
+        raw_for_colors,
+    } = rendered;
+    // Complete local transforms historically profile their resident, rendered
+    // result. An untransformed complete source uses typed extrema and raw keys.
+    let exact_color_domain = matches!(policy, ProjectionPolicy::Complete)
+        && settings.filters.is_empty()
+        && settings.sorts.is_empty();
+
+    for (visible_column, (&column, &numeric_profile)) in visible.iter().zip(profiles).enumerate() {
+        let Some(rules) = settings.colors.get(&column) else {
+            continue;
+        };
+        if rules.is_empty() {
+            continue;
+        }
+        let typed_range = typed_extrema.get(visible_column).copied().flatten();
+        let raw_slot = raw_color_slots.get(visible_column).copied().flatten();
+        let demand = ColorProfileDemand::for_rules(rules);
+        let mut extrema = if exact_color_domain && demand.extrema {
+            typed_range
+        } else {
+            None
+        };
+        let mut identifiers = BTreeSet::new();
+        let needs_resident_extrema =
+            demand.extrema && (!exact_color_domain || typed_range.is_none());
+        if needs_resident_extrema || demand.identifiers {
+            for (rendered_row, overrides) in rows.iter().zip(raw_for_colors.iter()) {
+                let rendered = &rendered_row
+                    .get(visible_column)
+                    .ok_or_else(|| anyhow::anyhow!("missing projected cell"))?
+                    .text;
+                let raw = raw_slot
+                    .and_then(|slot| overrides.get(slot)?.as_deref())
+                    .unwrap_or(rendered);
+                if needs_resident_extrema {
+                    if let Some(value) =
+                        parse_numeric_scalar(raw, numeric_profile).filter(|value| value.is_finite())
+                    {
+                        extrema = Some(match extrema {
+                            Some((min, max)) => (min.min(value), max.max(value)),
+                            None => (value, value),
+                        });
                     }
-                    if demand.identifiers {
-                        let key = if exact_color_domain { raw } else { rendered };
-                        if !key.is_empty() {
-                            identifiers.insert(key.to_owned());
-                        }
+                }
+                if demand.identifiers {
+                    let key = if exact_color_domain { raw } else { rendered };
+                    if !key.is_empty() {
+                        identifiers.insert(key.to_owned());
                     }
                 }
             }
-            if demand.extrema && extrema.is_none() {
-                extrema = typed_extrema[visible_column];
-            }
-            let evaluator = CompiledColumnColors::prepare(
-                theme,
-                rules,
-                ColumnColorProfile {
-                    scope: if matches!(policy, ProjectionPolicy::Complete) {
-                        ColorProfileScope::CompleteResult
-                    } else {
-                        ColorProfileScope::EmittedPreview
-                    },
-                    numeric_profile,
-                    numeric_min_max: extrema,
-                    identifier_indexes: identifiers
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, key)| (key, index))
-                        .collect(),
+        }
+        if demand.extrema && extrema.is_none() {
+            extrema = typed_range;
+        }
+        let evaluator = CompiledColumnColors::prepare(
+            theme,
+            rules,
+            ColumnColorProfile {
+                scope: if matches!(policy, ProjectionPolicy::Complete) {
+                    ColorProfileScope::CompleteResult
+                } else {
+                    ColorProfileScope::EmittedPreview
                 },
-            );
-            for (index, rendered_row) in rows.iter_mut().enumerate() {
-                let rendered = &mut rendered_row[visible_column];
-                let raw = raw_color_slots[visible_column]
-                    .and_then(|slot| raw_for_colors[index][slot].as_deref())
-                    .unwrap_or(&rendered.text);
-                rendered.foreground = evaluator.evaluate(raw, &rendered.text);
-            }
+                numeric_profile,
+                numeric_min_max: extrema,
+                identifier_indexes: identifiers
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, key)| (key, index))
+                    .collect(),
+            },
+        );
+        for (rendered_row, overrides) in rows.iter_mut().zip(raw_for_colors.iter()) {
+            let rendered = rendered_row
+                .get_mut(visible_column)
+                .ok_or_else(|| anyhow::anyhow!("missing projected cell"))?;
+            let raw = raw_slot
+                .and_then(|slot| overrides.get(slot)?.as_deref())
+                .unwrap_or(&rendered.text);
+            rendered.foreground = evaluator.evaluate(raw, &rendered.text);
         }
     }
-    if table_layout {
-        for row in &mut rows {
-            for cell in row {
-                cell.text = freeze_table_cell(std::mem::take(&mut cell.text));
-            }
-        }
-    }
+    Ok(())
+}
 
-    let columns = if table_layout {
+fn prepare_columns(
+    settings: &ProjectionSettings,
+    definition: &TableDefinition,
+    visible: &[usize],
+    numeric_align: &[bool],
+    header: &[PreparedCell],
+    rows: &[Vec<PreparedCell>],
+    table_layout: bool,
+) -> Vec<PreparedColumn> {
+    if table_layout {
         visible
             .iter()
+            .zip(numeric_align)
             .enumerate()
-            .map(|(position, &column)| {
+            .map(|(position, (&column, &align_right))| {
                 let header_width = header.get(position).map_or_else(
-                    || display_width(&selected.definition.columns[column].display_name).max(1),
+                    || {
+                        definition
+                            .columns
+                            .get(column)
+                            .map_or(1, |source| display_width(&source.display_name).max(1))
+                    },
                     |cell: &PreparedCell| display_width(&cell.text).max(1),
                 );
                 let content_width = rows
                     .iter()
-                    .map(|row| display_width(&row[position].text))
+                    .filter_map(|row| row.get(position).map(|cell| display_width(&cell.text)))
                     .max()
                     .unwrap_or(1)
                     .max(1);
@@ -1180,10 +1368,10 @@ pub(crate) fn prepare(
                             .and_then(|config| config.width)
                     })
                     .map(|width| match width {
-                        crate::saved_views::ColumnWidth::Fixed(value) => value as usize,
+                        crate::saved_views::ColumnWidth::Fixed(value) => usize::from(value),
                         crate::saved_views::ColumnWidth::Header => header_width,
-                        crate::saved_views::ColumnWidth::Content => content_width,
-                        crate::saved_views::ColumnWidth::Mode => content_width,
+                        crate::saved_views::ColumnWidth::Content
+                        | crate::saved_views::ColumnWidth::Mode => content_width,
                         crate::saved_views::ColumnWidth::Max => {
                             header_width.max(content_width).min(250)
                         }
@@ -1195,20 +1383,22 @@ pub(crate) fn prepare(
                     .get(&column)
                     .copied()
                     .or(match settings.width {
-                        crate::view::ColumnWidthMode::Fixed(width) => Some(width as usize),
+                        crate::view::ColumnWidthMode::Fixed(width) => Some(usize::from(width)),
                         _ => None,
                     })
                     .or(saved_width)
                     .unwrap_or(header_width.max(content_width))
                     .max(1);
                 PreparedColumn {
-                    alignment: settings.alignment.get(&column).copied().unwrap_or(
-                        if numeric_align[position] {
+                    alignment: settings
+                        .alignment
+                        .get(&column)
+                        .copied()
+                        .unwrap_or(if align_right {
                             crate::view::ColumnAlignment::Right
                         } else {
                             crate::view::ColumnAlignment::Left
-                        },
-                    ),
+                        }),
                     width,
                 }
             })
@@ -1221,20 +1411,7 @@ pub(crate) fn prepare(
             };
             visible.len()
         ]
-    };
-    Ok(FrozenProjection {
-        output: PreparedOutput {
-            header_visible,
-            header,
-            rows,
-            columns,
-            gap: settings.gap,
-            header_style,
-            cell_style,
-        },
-        remaining: selected.remaining,
-        diagnostics: settings.diagnostics,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -1297,7 +1474,7 @@ mod tests {
                         generation,
                         ordinal,
                     },
-                    vec![CellValue::Integer(ordinal as i64)],
+                    vec![CellValue::Integer(i64::try_from(ordinal).unwrap())],
                 )
             })
             .collect();

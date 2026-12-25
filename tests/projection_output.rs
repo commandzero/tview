@@ -1,3 +1,4 @@
+#![cfg(test)]
 use assert_cmd::Command;
 use std::io::{BufRead, Cursor};
 
@@ -224,6 +225,9 @@ fn required_matching_lookahead_error_never_publishes_partial_rows() {
 #[cfg(feature = "saved-views")]
 #[test]
 fn complete_filtered_colors_use_resident_profile_but_preview_uses_emitted_rows() {
+    fn middle(text: &str) -> &str {
+        text.lines().nth(2).unwrap()
+    }
     let directory = tempfile::tempdir().unwrap();
     let view_dir = directory.path().join("tview/views");
     std::fs::create_dir_all(&view_dir).unwrap();
@@ -268,9 +272,6 @@ fn complete_filtered_colors_use_resident_profile_but_preview_uses_emitted_rows()
         let complete = colored("filtered", false);
         let source_domain = colored("unfiltered", false);
         let preview = colored("filtered", true);
-        fn middle(text: &str) -> &str {
-            text.lines().nth(2).unwrap()
-        }
         assert_ne!(middle(&complete), middle(&source_domain));
         assert_ne!(middle(&complete), middle(&preview));
     }

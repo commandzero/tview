@@ -1,3 +1,4 @@
+#![cfg(test)]
 #[path = "support/elasticrc.rs"]
 pub mod elasticrc;
 #[cfg(feature = "elasticsearch")]

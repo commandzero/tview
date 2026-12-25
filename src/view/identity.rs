@@ -27,13 +27,13 @@ impl TableView {
         store
             .0
             .borrow_mut()
-            .stable_row_identity(RowIndex(row.ordinal as usize))
+            .stable_row_identity(RowIndex(usize::try_from(row.ordinal)?))
     }
 
     pub(super) fn restore_stable_identities(
         &mut self,
-        cursor_identity: Option<crate::table::StableRowIdentity>,
-        mark_identity: Option<crate::table::StableRowIdentity>,
+        cursor_identity: Option<&StableRowIdentity>,
+        mark_identity: Option<&StableRowIdentity>,
     ) -> anyhow::Result<()> {
         if cursor_identity.is_none() && mark_identity.is_none() {
             self.cursor.row = 0;
@@ -41,8 +41,8 @@ impl TableView {
             self.mark_identity = None;
             return Ok(());
         }
-        let mut cursor_match = StableRowMatch::new(cursor_identity.as_ref());
-        let mut mark_match = StableRowMatch::new(mark_identity.as_ref());
+        let mut cursor_match = StableRowMatch::new(cursor_identity);
+        let mut mark_match = StableRowMatch::new(mark_identity);
         self.scan_stable_rows(&mut cursor_match, &mut mark_match)?;
         self.cursor.row = cursor_match.unique_position().unwrap_or(0);
         self.restore_mark_row(mark_match.unique_position());
@@ -80,9 +80,9 @@ impl TableView {
             cursor_match.observe(identity.as_ref(), position);
             mark_match.observe(identity.as_ref(), position);
             if !transformed && index >= self.row_ids.len() {
-                self.append_source_row(source_row);
+                self.append_source_row(&source_row);
             }
-            index += 1;
+            index = crate::table::next_row_index(index)?;
         }
         if transformed {
             return Ok(());
@@ -95,12 +95,15 @@ impl TableView {
     }
 
     fn restore_mark_row(&mut self, row: Option<usize>) {
-        let Some((row, (_, column_id))) = row.zip(self.mark_identity) else {
+        let Some(((row, id), (_, column_id))) = row
+            .and_then(|row| self.row_ids.get(row).map(|id| (row, *id)))
+            .zip(self.mark_identity)
+        else {
             self.mark = None;
             self.mark_identity = None;
             return;
         };
-        self.mark_identity = Some((self.row_ids[row], column_id));
+        self.mark_identity = Some((id, column_id));
         if let Some(mark) = &mut self.mark {
             mark.row = row;
         }
@@ -109,7 +112,7 @@ impl TableView {
 
 struct StableRowMatch<'a> {
     wanted: Option<&'a StableRowIdentity>,
-    count: usize,
+    matched: bool,
     position: Option<usize>,
 }
 
@@ -117,20 +120,21 @@ impl<'a> StableRowMatch<'a> {
     fn new(wanted: Option<&'a StableRowIdentity>) -> Self {
         Self {
             wanted,
-            count: 0,
+            matched: false,
             position: None,
         }
     }
 
     fn observe(&mut self, identity: Option<&StableRowIdentity>, position: Option<usize>) {
         if identity.is_some_and(|identity| self.wanted == Some(identity)) {
-            self.count += 1;
-            self.position = position;
+            // A second match makes the identity ambiguous even if one row is filtered out.
+            self.position = if self.matched { None } else { position };
+            self.matched = true;
         }
     }
 
     fn unique_position(&self) -> Option<usize> {
-        (self.count == 1).then_some(self.position).flatten()
+        self.position
     }
 }
 
