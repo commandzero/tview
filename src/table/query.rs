@@ -2,7 +2,7 @@ use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    mpsc, Arc, OnceLock,
+    mpsc, Arc, Mutex,
 };
 
 use super::{CellValue, ColumnId, SourceGeneration, SourceQueryTask, SourceResult};
@@ -420,21 +420,34 @@ impl Drop for SourceQueryCoordinator {
 }
 
 fn source_runtime_handle() -> Result<tokio::runtime::Handle, String> {
-    static FALLBACK_RUNTIME: OnceLock<std::io::Result<tokio::runtime::Runtime>> = OnceLock::new();
+    static FALLBACK_RUNTIME: Mutex<Option<tokio::runtime::Runtime>> = Mutex::new(None);
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         return Ok(handle);
     }
-    FALLBACK_RUNTIME
-        .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .thread_name("tview-runtime")
-                .enable_all()
-                .build()
-        })
-        .as_ref()
-        .map(|runtime| runtime.handle().clone())
-        .map_err(|error| format!("cannot start source query runtime: {error}"))
+    fallback_runtime_handle(&FALLBACK_RUNTIME, || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("tview-runtime")
+            .enable_all()
+            .build()
+    })
+    .map_err(|error| format!("cannot start source query runtime: {error}"))
+}
+
+fn fallback_runtime_handle(
+    cache: &Mutex<Option<tokio::runtime::Runtime>>,
+    build: impl FnOnce() -> std::io::Result<tokio::runtime::Runtime>,
+) -> std::io::Result<tokio::runtime::Handle> {
+    // Serialize startup, leaving the cache empty if a temporary resource limit prevents it.
+    let mut slot = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Ok(match *slot {
+        Some(ref runtime) => runtime,
+        None => slot.insert(build()?),
+    }
+    .handle()
+    .clone())
 }
 
 async fn source_query_worker(
@@ -675,6 +688,23 @@ mod tests {
             non_finite.validate(),
             Err(SourceQueryValidationError::NonFiniteOperand)
         );
+    }
+
+    #[test]
+    fn fallback_runtime_retries_after_failure_and_reuses_success() {
+        let cache = Mutex::new(None);
+        let failed = fallback_runtime_handle(&cache, || {
+            Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+        });
+        assert_eq!(failed.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+
+        let recovered = fallback_runtime_handle(&cache, || {
+            tokio::runtime::Builder::new_current_thread().build()
+        })
+        .unwrap();
+        let reused =
+            fallback_runtime_handle(&cache, || panic!("runtime was already built")).unwrap();
+        assert_eq!(recovered.id(), reused.id());
     }
 
     #[test]
