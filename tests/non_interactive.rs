@@ -1,5 +1,7 @@
+#![cfg(test)]
 use assert_cmd::Command;
 use predicates::prelude::*;
+use std::fmt::Write as _;
 use std::io::{BufRead, Cursor};
 use std::process::Stdio;
 
@@ -595,7 +597,7 @@ fn warnings_use_stderr_without_corrupting_table_bytes() {
 fn early_closing_consumer_is_a_clean_exit() {
     let mut contents = String::from("id,value\n");
     for index in 0..100_000 {
-        contents.push_str(&format!("{index},row-{index}\n"));
+        writeln!(contents, "{index},row-{index}").unwrap();
     }
     let file = fixture(&contents, ".csv");
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_tview"))
@@ -1442,13 +1444,13 @@ fn preview_numeric_saved_filters_use_late_profile_evidence() {
     std::fs::create_dir_all(&views).unwrap();
     std::fs::write(
         views.join("numeric.yml"),
-        r#"name: numeric
+        r"name: numeric
 filenames: ['*']
 source: {}
 view:
   filters:
     - {column: Value, action: in, kind: numeric, condition: '>2m'}
-"#,
+",
     )
     .unwrap();
     let file = fixture("Name,Value\na,1\nb,2m\nc,3s\nd,1h\n", ".csv");
@@ -1540,10 +1542,10 @@ fn preview_file_source_limit_and_selective_view_filters_stop_at_the_right_rows()
     let views = config.path().join("tview/views");
     std::fs::create_dir_all(&views).unwrap();
     std::fs::write(views.join("filtered.yml"), "name: filtered\nfilenames: ['*']\nsource:\n  limit: 105\n  filters:\n    - {column: id, operator: is_not_null}\nview:\n  filters:\n    - {column: id, action: in, kind: numeric, condition: '>100'}\n").unwrap();
-    let content = format!(
-        "id\n{}",
-        (1..1000).map(|n| format!("{n}\n")).collect::<String>()
-    );
+    let mut content = String::from("id\n");
+    for n in 1..1000 {
+        writeln!(content, "{n}").unwrap();
+    }
     let file = fixture(&content, ".csv");
     tview_command()
         .env("XDG_CONFIG_HOME", config.path())

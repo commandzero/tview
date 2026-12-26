@@ -1,6 +1,11 @@
-use super::*;
+use super::{
+    decode_input, delimited_column, delimited_definition, sniff_delimiter, CellValue,
+    InMemoryTable, IndexProgress, InputSource, OpenOptions, OpenedSource, OpenedTable, Quoting,
+    Row, RowCount, RowIndex, RowVisitor, ScanProgress, ScanRequest, SchemaDelta, SchemaState,
+    SourceGeneration, TableDefinition, TableStore,
+};
 use crate::ingest::SchemaScan;
-use crate::table::RowId;
+use crate::table::{RowId, ScanDirection};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::PathBuf;
@@ -19,29 +24,29 @@ struct DecodedReader {
 
 impl DecodedReader {
     fn restart_with_fallback(&mut self, offset: u64) -> io::Result<bool> {
+        const ENCODING_FALLBACK_PROBE_BYTES: u64 = 8 * 1024 * 1024;
         let Some(path) = self.fallback_path.take() else {
             return Ok(false);
         };
-        const ENCODING_FALLBACK_PROBE_BYTES: u64 = 8 * 1024 * 1024;
         let mut bytes = Vec::new();
         std::fs::File::open(&path)?
             .take(ENCODING_FALLBACK_PROBE_BYTES)
             .read_to_end(&mut bytes)?;
-        let decoded = crate::ingest::decode_input(&bytes, None)
+        let probe = crate::ingest::decode_input(&bytes, None)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
-        if decoded.encoding == "utf-8" {
+        if probe.encoding == "utf-8" {
             return Ok(false);
         }
-        let cp720 = decoded.encoding == "cp720";
+        let cp720 = probe.encoding == "cp720";
         let decoder = if cp720 {
             None
         } else {
             Some(
-                crate::ingest::encoding_for_label(&decoded.encoding)
+                crate::ingest::encoding_for_label(&probe.encoding)
                     .ok_or_else(|| {
                         io::Error::new(
                             io::ErrorKind::InvalidData,
-                            format!("unknown encoding '{}'", decoded.encoding),
+                            format!("unknown encoding '{}'", probe.encoding),
                         )
                     })?
                     .new_decoder(),
@@ -54,9 +59,12 @@ impl DecodedReader {
             if available.is_empty() {
                 return Ok(false);
             }
-            let consumed = remaining.min(available.len() as u64) as usize;
+            let consumed =
+                usize::try_from(remaining).map_or(available.len(), |n| n.min(available.len()));
             reader.consume(consumed);
-            remaining -= consumed as u64;
+            remaining = remaining
+                .checked_sub(u64::try_from(consumed).map_err(io::Error::other)?)
+                .ok_or_else(|| io::Error::other("invalid decoder offset"))?;
         }
         self.input = Box::new(reader);
         self.decoder = decoder;
@@ -90,15 +98,18 @@ impl Read for DecodedReader {
                 }
             } else {
                 let eof = available.is_empty();
-                let input = &available[..available.len().min(1)];
+                let input = available.first().map_or(&[][..], std::slice::from_ref);
                 let (_, consumed, errors) = self
                     .decoder
                     .as_mut()
-                    .expect("decoder")
+                    .ok_or_else(|| io::Error::other("missing input decoder"))?
                     .decode_to_string(input, &mut text, eof);
                 self.input.consume(consumed);
                 let previous_consumed = self.raw_consumed;
-                self.raw_consumed += consumed as u64;
+                self.raw_consumed = self
+                    .raw_consumed
+                    .checked_add(u64::try_from(consumed).map_err(io::Error::other)?)
+                    .ok_or_else(|| io::Error::other("input byte offset overflow"))?;
                 let restart_offset = self.decoder_pending_start.unwrap_or(previous_consumed);
                 if errors {
                     if self.restart_with_fallback(restart_offset)? {
@@ -191,8 +202,8 @@ struct SequentialDelimited {
     eof: bool,
 }
 
-pub(super) fn open(source: InputSource, options: &OpenOptions) -> anyhow::Result<OpenedSource> {
-    let input: Box<dyn BufRead + Send> = match &source {
+pub(super) fn open(source: &InputSource, options: &OpenOptions) -> anyhow::Result<OpenedSource> {
+    let input: Box<dyn BufRead + Send> = match source {
         InputSource::Path(path) => Box::new(BufReader::new(std::fs::File::open(path)?)),
         InputSource::Stdin => Box::new(BufReader::new(std::io::stdin())),
         _ => anyhow::bail!("preview requires a local file or stdin"),
@@ -200,15 +211,15 @@ pub(super) fn open(source: InputSource, options: &OpenOptions) -> anyhow::Result
     open_reader(source, options, input)
 }
 
-fn open_reader(
-    source: InputSource,
+fn decoded_stream(
+    source: &InputSource,
     options: &OpenOptions,
     mut input: Box<dyn BufRead + Send>,
-) -> anyhow::Result<OpenedSource> {
+) -> anyhow::Result<BufReader<Box<dyn Read + Send>>> {
     const ENCODING_PROBE_BYTES: u64 = 1024 * 1024;
     const PREVIEW_ENCODING_PROBE_BYTES: u64 = 8192;
     let mut encoding_probe = Vec::new();
-    if options.delimited.encoding.is_none() && matches!(&source, InputSource::Path(_)) {
+    if options.delimited.encoding.is_none() && matches!(source, InputSource::Path(_)) {
         let probe_bytes = if options.preview {
             PREVIEW_ENCODING_PROBE_BYTES
         } else {
@@ -249,12 +260,12 @@ fn open_reader(
         )
     };
     let fallback_path = (label == "utf-8" && options.delimited.encoding.is_none())
-        .then(|| match &source {
+        .then(|| match source {
             InputSource::Path(path) => path.clone(),
             _ => PathBuf::new(),
         })
         .filter(|path| !path.as_os_str().is_empty());
-    let decoded: Box<dyn Read + Send> = if label == "utf-8" && fallback_path.is_none() {
+    let stream: Box<dyn Read + Send> = if label == "utf-8" && fallback_path.is_none() {
         Box::new(input)
     } else {
         Box::new(DecodedReader {
@@ -268,11 +279,17 @@ fn open_reader(
             decoder_pending_start: None,
         })
     };
-    let mut decoded = BufReader::new(decoded);
+    Ok(BufReader::new(stream))
+}
+
+fn sniff_records(
+    mut stream: BufReader<Box<dyn Read + Send>>,
+    options: &OpenOptions,
+) -> anyhow::Result<Records> {
     // Sniff the first physical line and, for leading blank/comment lines, a small bounded
     // follow-up sample. Replay every sampled line so preview parsing sees the same input.
     let mut sample = String::new();
-    decoded.read_line(&mut sample)?;
+    stream.read_line(&mut sample)?;
     let first_line_needs_followup = sample
         .lines()
         .next()
@@ -290,14 +307,14 @@ fn open_reader(
                 .count()
                 % 2
                 != 0;
-        let mut complete_records = usize::from(!quoted && !sample.trim().is_empty());
+        let mut has_record = !quoted && !sample.trim().is_empty();
         let mut line = String::new();
         for _ in 0..3 {
-            if sample.len() >= 8192 || complete_records >= 2 {
+            if sample.len() >= 8192 {
                 break;
             }
             line.clear();
-            if decoded.read_line(&mut line)? == 0 {
+            if stream.read_line(&mut line)? == 0 {
                 break;
             }
             if quoting
@@ -310,10 +327,13 @@ fn open_reader(
             {
                 quoted = !quoted;
             }
-            if !quoted && !line.trim().is_empty() {
-                complete_records += 1;
-            }
             sample.push_str(&line);
+            if !quoted && !line.trim().is_empty() {
+                if has_record {
+                    break;
+                }
+                has_record = true;
+            }
         }
     }
     let delimiter = options
@@ -321,8 +341,8 @@ fn open_reader(
         .delimiter
         .unwrap_or_else(|| sniff_delimiter(&sample).unwrap_or(b','));
     let replay: Box<dyn Read + Send> =
-        Box::new(std::io::Cursor::new(sample.into_bytes()).chain(decoded));
-    let mut records = if delimiter == b' ' {
+        Box::new(std::io::Cursor::new(sample.into_bytes()).chain(stream));
+    Ok(if delimiter == b' ' {
         Records::Space {
             reader: BufReader::new(replay),
             first: true,
@@ -339,7 +359,15 @@ fn open_reader(
                 .from_reader(replay),
             pending: VecDeque::new(),
         }
-    };
+    })
+}
+
+fn open_reader(
+    source: &InputSource,
+    options: &OpenOptions,
+    input: Box<dyn BufRead + Send>,
+) -> anyhow::Result<OpenedSource> {
+    let mut records = sniff_records(decoded_stream(source, options, input)?, options)?;
     let mut sample = Vec::new();
     for _ in 0..2 {
         match records.next() {
@@ -348,7 +376,10 @@ fn open_reader(
             Err(_)
                 if options.limit.is_some_and(|limit| limit.get() == 1)
                     && sample.len() == 1
-                    && sample[0].iter().any(|cell| cell.parse::<f64>().is_ok()) =>
+                    && sample
+                        .iter()
+                        .flatten()
+                        .any(|cell| cell.parse::<f64>().is_ok()) =>
             {
                 // The header detector treats a numeric first record as data.
                 // An all-text record still needs the second record to classify it.
@@ -383,12 +414,11 @@ fn open_reader(
         .into_iter()
         .skip(header_rows)
         .take(1)
-        .enumerate()
-        .map(|(index, row)| {
+        .map(|row| {
             Row::new(
                 crate::table::RowId {
                     generation,
-                    ordinal: index as u64,
+                    ordinal: 0,
                 },
                 row.into_iter().map(CellValue::Text).collect(),
             )
@@ -398,7 +428,7 @@ fn open_reader(
         records,
         definition: definition.clone(),
         initial_schema_column_count,
-        live_input: matches!(&source, InputSource::Stdin),
+        live_input: matches!(source, InputSource::Stdin),
         rows,
         eof: false,
     };
@@ -421,7 +451,7 @@ fn open_reader(
 impl TableStore for SequentialDelimited {
     fn present_columns(&self, row: RowId) -> Option<Vec<usize>> {
         self.rows
-            .get(row.ordinal as usize)
+            .get(usize::try_from(row.ordinal).ok()?)
             .map(|row| (0..row.cells.len().max(self.initial_schema_column_count)).collect())
     }
 
@@ -450,7 +480,7 @@ impl TableStore for SequentialDelimited {
     }
     fn ensure_indexed_through(&mut self, index: RowIndex) -> anyhow::Result<IndexProgress> {
         let mut delta = SchemaDelta::default();
-        let mut bytes_scanned = 0;
+        let mut bytes_scanned = 0_u64;
         while !self.eof && self.rows.len() <= index.0 {
             let Some(cells) = self.records.next()? else {
                 self.eof = true;
@@ -461,11 +491,15 @@ impl TableStore for SequentialDelimited {
                 self.definition.columns.push(column.clone());
                 delta.added_columns.push(column);
             }
-            bytes_scanned += cells.iter().map(|cell| cell.len() as u64).sum::<u64>();
+            for cell in &cells {
+                bytes_scanned = bytes_scanned
+                    .checked_add(u64::try_from(cell.len())?)
+                    .ok_or_else(|| anyhow::anyhow!("scanned byte count overflow"))?;
+            }
             self.rows.push(Row::new(
                 crate::table::RowId {
                     generation: self.generation(),
-                    ordinal: self.rows.len() as u64,
+                    ordinal: u64::try_from(self.rows.len())?,
                 },
                 cells.into_iter().map(CellValue::Text).collect(),
             ));
@@ -484,7 +518,7 @@ impl TableStore for SequentialDelimited {
     ) -> anyhow::Result<ScanProgress> {
         let mut next = Some(request.start);
         let mut visited = 0;
-        while visited < request.max_rows {
+        for count in 1..=request.max_rows {
             let Some(index) = next else {
                 break;
             };
@@ -492,7 +526,7 @@ impl TableStore for SequentialDelimited {
                 next = None;
                 break;
             };
-            visited += 1;
+            visited = count;
             next = match request.direction {
                 ScanDirection::Forward => index.0.checked_add(1).map(RowIndex),
                 ScanDirection::Reverse => index.0.checked_sub(1).map(RowIndex),
@@ -516,6 +550,22 @@ impl TableStore for SequentialDelimited {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_column_probe_replays_two_records_without_waiting_for_a_third() {
+        let (input, count) =
+            crate::ingest::CountingReader::new(io::Cursor::new(b"name\none\ntwo\n"));
+        let stream: BufReader<Box<dyn Read + Send>> = BufReader::with_capacity(1, Box::new(input));
+        let mut records = sniff_records(stream, &OpenOptions::default()).unwrap();
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::Relaxed),
+            b"name\none\n".len()
+        );
+        for value in ["name", "one", "two"] {
+            assert_eq!(records.next().unwrap().unwrap(), [value]);
+        }
+    }
+
     #[test]
     fn preview_reads_are_bounded_regardless_of_lazy_threshold() {
         for threshold in [1, u64::MAX] {
@@ -523,7 +573,7 @@ mod tests {
                 .chain(std::io::repeat(b'x').take(200 * 1024 * 1024));
             let (input, count) = crate::ingest::CountingReader::new(input);
             let mut table = open_reader(
-                InputSource::Stdin,
+                &InputSource::Stdin,
                 &OpenOptions {
                     preview: true,
                     lazy_threshold_bytes: threshold,

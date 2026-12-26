@@ -1,4 +1,8 @@
-use super::*;
+use super::{
+    file_source_filter_matches, validate_source_query, ColumnId, InMemoryTable, IndexProgress, Row,
+    RowCount, RowId, RowIndex, RowVisitor, ScanDirection, ScanProgress, ScanRequest, SchemaDelta,
+    SourceFilter, SourceFilterScope, SourceGeneration, SourceQuery, TableDefinition, TableStore,
+};
 
 /// Applies file source filters and limits on demand for direct previews.
 pub(crate) struct PreviewSourceStore {
@@ -45,6 +49,31 @@ impl PreviewSourceStore {
             complete: false,
             exposed_column_count,
         })
+    }
+
+    fn expose_columns(
+        &mut self,
+        present_columns: Vec<usize>,
+        delta: &mut SchemaDelta,
+    ) -> anyhow::Result<()> {
+        let Some(last) = present_columns.into_iter().max() else {
+            return Ok(());
+        };
+        let required_columns = last
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("preview column count overflow"))?;
+        if self.exposed_column_count < required_columns {
+            delta.added_columns.extend(
+                self.definition
+                    .columns
+                    .get(self.exposed_column_count..required_columns)
+                    .ok_or_else(|| anyhow::anyhow!("preview row exceeds schema width"))?
+                    .iter()
+                    .cloned(),
+            );
+            self.exposed_column_count = required_columns;
+        }
+        Ok(())
     }
 
     fn request_resolved(&self, request: &crate::ingest::SourceFilterRequest) -> bool {
@@ -139,7 +168,7 @@ impl TableStore for PreviewSourceStore {
     }
     fn ensure_indexed_through(&mut self, index: RowIndex) -> anyhow::Result<IndexProgress> {
         let mut delta = SchemaDelta::default();
-        let mut bytes_scanned = 0;
+        let mut bytes_scanned = 0_u64;
         while !self.complete && (self.rows.len() <= index.0 || !self.requests_resolved()) {
             if self.rows.len() >= self.query.limit.get() && self.requests_resolved() {
                 self.complete = true;
@@ -147,13 +176,15 @@ impl TableStore for PreviewSourceStore {
             }
             let progress = self.base.ensure_indexed_through(RowIndex(self.next))?;
             self.definition.apply_delta(progress.schema_delta.clone())?;
-            bytes_scanned += progress.bytes_scanned;
+            bytes_scanned = bytes_scanned
+                .checked_add(progress.bytes_scanned)
+                .ok_or_else(|| anyhow::anyhow!("preview byte count overflow"))?;
             let Some(row) = self.base.row(RowIndex(self.next))? else {
                 self.validate_requests()?;
                 self.complete = true;
                 break;
             };
-            self.next += 1;
+            self.next = crate::table::next_row_index(self.next)?;
             let mut matches = true;
             for request in &self.requests {
                 let scope = if request.column == "*" {
@@ -206,18 +237,7 @@ impl TableStore for PreviewSourceStore {
                         .base
                         .present_columns(row.id)
                         .unwrap_or_else(|| (0..row.cells.len()).collect());
-                    let required_columns = present_columns
-                        .into_iter()
-                        .max()
-                        .map_or(0, |column| column.saturating_add(1));
-                    if self.exposed_column_count < required_columns {
-                        delta.added_columns.extend(
-                            self.definition.columns[self.exposed_column_count..required_columns]
-                                .iter()
-                                .cloned(),
-                        );
-                        self.exposed_column_count = required_columns;
-                    }
+                    self.expose_columns(present_columns, &mut delta)?;
                     delta
                         .widened_types
                         .extend(progress.schema_delta.widened_types);
@@ -244,7 +264,7 @@ impl TableStore for PreviewSourceStore {
     ) -> anyhow::Result<ScanProgress> {
         let mut next = Some(request.start);
         let mut visited = 0;
-        while visited < request.max_rows {
+        for count in 1..=request.max_rows {
             let Some(index) = next else {
                 break;
             };
@@ -252,7 +272,7 @@ impl TableStore for PreviewSourceStore {
                 next = None;
                 break;
             };
-            visited += 1;
+            visited = count;
             next = match request.direction {
                 ScanDirection::Forward => index.0.checked_add(1).map(RowIndex),
                 ScanDirection::Reverse => index.0.checked_sub(1).map(RowIndex),

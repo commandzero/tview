@@ -168,7 +168,7 @@ pub struct ColumnInfo {
     pub filters: Vec<ColumnFilterSummary>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColumnInfoUpdate {
     pub visible: bool,
     pub alignment: Option<ColumnAlignment>,
@@ -284,6 +284,7 @@ pub(crate) struct ColumnDisplayMetadata {
 }
 
 impl Viewport {
+    #[must_use]
     pub fn new(height: usize, width: usize) -> Self {
         Self {
             origin: Position::default(),

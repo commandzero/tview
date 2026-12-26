@@ -119,6 +119,45 @@ fn generated_color(
     resolve_once(theme, colors, reference).map(resolved_color_rgb)
 }
 
+fn identifier_cycle(
+    theme: &ResolvedTheme,
+    colors: &IdentifierColors,
+    resolved: &mut BTreeMap<String, Option<ResolvedColor>>,
+) -> Vec<Option<Color>> {
+    let configured = match colors {
+        IdentifierColors::Auto => theme.identifier_colors.as_slice(),
+        IdentifierColors::Colors(colors) => colors.as_slice(),
+    };
+    let families = if configured.is_empty() {
+        DEFAULT_IDENTIFIER_COLORS.to_vec()
+    } else {
+        configured.iter().map(String::as_str).collect()
+    };
+    let targets = families
+        .into_iter()
+        .map(|color| generated_color(theme, resolved, color))
+        .collect::<Vec<_>>();
+    let mut cycle = Vec::new();
+    for shade in 0..IDENTIFIER_SHADES {
+        let ratio = f64::from(shade) / f64::from(IDENTIFIER_SHADES - 1);
+        for target in &targets {
+            cycle.push(target.map(|target| {
+                let rgb = interpolate_rgb(dark_identifier_rgb(target), target, ratio);
+                color_for_terminal(
+                    ResolvedColor::Rgb {
+                        r: rgb.0,
+                        g: rgb.1,
+                        b: rgb.2,
+                        a: 255,
+                    },
+                    theme.resolved_mode,
+                )
+            }));
+        }
+    }
+    cycle
+}
+
 impl CompiledColumnColors {
     pub(crate) fn prepare(
         theme: &ResolvedTheme,
@@ -158,16 +197,16 @@ impl CompiledColumnColors {
                 ),
                 ConditionalColorRule::AutoGradient { colors, steps } => {
                     let steps = (*steps).max(1);
-                    let stops = colors
+                    let palette = colors
                         .iter()
                         .map(|color| generated_color(theme, &mut resolved, color))
                         .collect::<Vec<_>>();
-                    let buckets = if stops.is_empty() {
+                    let buckets = if palette.is_empty() {
                         Vec::new()
                     } else {
                         (0..steps)
                             .map(|bucket| {
-                                gradient_bucket(&stops, bucket, steps).map(|rgb| {
+                                gradient_bucket(&palette, bucket, steps).map(|rgb| {
                                     color_for_terminal(
                                         ResolvedColor::Rgb {
                                             r: rgb.0,
@@ -189,38 +228,7 @@ impl CompiledColumnColors {
                     }
                 }
                 ConditionalColorRule::Identifiers { colors } => {
-                    let configured = match colors {
-                        IdentifierColors::Auto => theme.identifier_colors.as_slice(),
-                        IdentifierColors::Colors(colors) => colors.as_slice(),
-                    };
-                    let families = if configured.is_empty() {
-                        DEFAULT_IDENTIFIER_COLORS.to_vec()
-                    } else {
-                        configured.iter().map(String::as_str).collect()
-                    };
-                    let targets = families
-                        .into_iter()
-                        .map(|color| generated_color(theme, &mut resolved, color))
-                        .collect::<Vec<_>>();
-                    let mut cycle = Vec::with_capacity(targets.len() * IDENTIFIER_SHADES);
-                    for shade in 0..IDENTIFIER_SHADES {
-                        let ratio = shade as f64 / (IDENTIFIER_SHADES - 1) as f64;
-                        for target in &targets {
-                            cycle.push(target.map(|target| {
-                                let rgb =
-                                    interpolate_rgb(dark_identifier_rgb(target), target, ratio);
-                                color_for_terminal(
-                                    ResolvedColor::Rgb {
-                                        r: rgb.0,
-                                        g: rgb.1,
-                                        b: rgb.2,
-                                        a: 255,
-                                    },
-                                    theme.resolved_mode,
-                                )
-                            }));
-                        }
-                    }
+                    let cycle = identifier_cycle(theme, colors, &mut resolved);
                     CompiledRule::Identifiers(cycle)
                 }
             })
@@ -252,7 +260,10 @@ impl CompiledColumnColors {
                         .enumerate()
                         .find(|(index, (stop, _))| {
                             number >= *stop
-                                && stops.get(index + 1).is_none_or(|(next, _)| number < *next)
+                                && index
+                                    .checked_add(1)
+                                    .and_then(|i| stops.get(i))
+                                    .is_none_or(|(next, _)| number < *next)
                         })
                         .map(|(_, (_, color))| *color)
                 }),
@@ -266,7 +277,11 @@ impl CompiledColumnColors {
                     }
                     let steps = buckets.len();
                     let ratio = ((number - min) / (max - min)).clamp(0.0, 1.0);
-                    let bucket = (ratio * steps as f64).floor().min((steps - 1) as f64) as usize;
+                    let bucket = gradient_index(
+                        (ratio * gradient_coordinate(steps))
+                            .floor()
+                            .min(gradient_coordinate(steps.checked_sub(1)?)),
+                    );
                     buckets.get(bucket).copied()
                 }),
                 CompiledRule::Identifiers(cycle) => {
@@ -276,7 +291,7 @@ impl CompiledColumnColors {
                         self.profile
                             .identifier_indexes
                             .get(rendered)
-                            .map(|index| cycle[*index % cycle.len()])
+                            .and_then(|index| cycle.get(index.checked_rem(cycle.len())?).copied())
                     }
                 }
             };
@@ -293,22 +308,39 @@ impl CompiledColumnColors {
     }
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::as_conversions,
+    reason = "The gradient is evaluated at f64 precision and the resulting array indices are checked before use."
+)]
+fn gradient_coordinate(index: usize) -> f64 {
+    index as f64
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::as_conversions,
+    reason = "Inputs are nonnegative, rounded gradient positions. Both callers check the index against the palette."
+)]
+fn gradient_index(position: f64) -> usize {
+    position as usize
+}
+
 fn gradient_bucket(
-    stops: &[Option<(u8, u8, u8)>],
+    palette: &[Option<(u8, u8, u8)>],
     bucket: usize,
     steps: usize,
 ) -> Option<(u8, u8, u8)> {
-    if stops.is_empty() {
-        return None;
+    if palette.len() <= 1 || steps <= 1 {
+        return palette.first().copied().flatten();
     }
-    if stops.len() == 1 || steps <= 1 {
-        return stops[0];
-    }
-    let position = bucket.min(steps - 1) as f64 / (steps - 1) as f64;
-    let scaled = position * (stops.len() - 1) as f64;
-    let left = stops[scaled.floor() as usize]?;
-    let right = stops[scaled.ceil() as usize]?;
-    Some(interpolate_rgb(left, right, scaled - scaled.floor()))
+    let last = steps.checked_sub(1)?;
+    let position = gradient_coordinate(bucket.min(last)) / gradient_coordinate(last);
+    let scaled = position * gradient_coordinate(palette.len().checked_sub(1)?);
+    let left = (*palette.get(gradient_index(scaled.floor()))?)?;
+    let right = (*palette.get(gradient_index(scaled.ceil()))?)?;
+    Some(interpolate_rgb(left, right, scaled.fract()))
 }
 
 fn value_matches(

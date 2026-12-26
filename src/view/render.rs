@@ -60,15 +60,18 @@ pub(crate) fn cell(
                 })
             })
             .unwrap_or_else(|| raw.to_owned()),
-        DisplayFormatMetadata::BooleanChar => parse_bool_key(raw)
-            .map(|value| if value { "y" } else { "n" }.to_owned())
-            .unwrap_or_else(|| raw.to_owned()),
-        DisplayFormatMetadata::BooleanBit => parse_bool_key(raw)
-            .map(|value| if value { "1" } else { "0" }.to_owned())
-            .unwrap_or_else(|| raw.to_owned()),
-        DisplayFormatMetadata::BooleanWord => parse_bool_key(raw)
-            .map(|value| if value { "true" } else { "false" }.to_owned())
-            .unwrap_or_else(|| raw.to_owned()),
+        DisplayFormatMetadata::BooleanChar => parse_bool_key(raw).map_or_else(
+            || raw.to_owned(),
+            |value| if value { "y" } else { "n" }.to_owned(),
+        ),
+        DisplayFormatMetadata::BooleanBit => parse_bool_key(raw).map_or_else(
+            || raw.to_owned(),
+            |value| if value { "1" } else { "0" }.to_owned(),
+        ),
+        DisplayFormatMetadata::BooleanWord => parse_bool_key(raw).map_or_else(
+            || raw.to_owned(),
+            |value| if value { "true" } else { "false" }.to_owned(),
+        ),
     }
 }
 
@@ -78,15 +81,9 @@ fn format_locale_number(
     locale: LocaleMetadata,
 ) -> Option<String> {
     let value = parse_numeric_scalar(raw, profile)?;
-    let decimal_places = raw
-        .split_once('.')
-        .map(|(_, fraction)| {
-            fraction
-                .chars()
-                .take_while(|ch| ch.is_ascii_digit())
-                .count()
-        })
-        .unwrap_or(0);
+    let decimal_places = raw.split_once('.').map_or(0, |(_, fraction)| {
+        fraction.chars().take_while(char::is_ascii_digit).count()
+    });
     Some(format_number_parts(value, decimal_places, true, locale))
 }
 
@@ -98,14 +95,14 @@ pub(crate) fn saved_column(
 ) -> ColumnDisplayMetadata {
     ColumnDisplayMetadata {
         type_explicit: column.column_type.is_some(),
-        column_type: column
-            .column_type
-            .map(super::binding::column_type_metadata)
-            .unwrap_or(if numeric {
+        column_type: column.column_type.map_or(
+            if numeric {
                 super::ColumnTypeMetadata::Float
             } else {
                 super::ColumnTypeMetadata::Text
-            }),
+            },
+            super::binding::column_type_metadata,
+        ),
         format: column
             .format
             .map(super::binding::display_format_metadata)

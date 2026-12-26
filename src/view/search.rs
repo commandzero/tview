@@ -1,5 +1,5 @@
 use super::{Position, TableView};
-use crate::ops::search::CaseInsensitiveQuery;
+use crate::ops::search::{CaseInsensitiveQuery, SearchDirection};
 use crate::table::RowCount;
 
 impl TableView {
@@ -9,7 +9,6 @@ impl TableView {
         direction: crate::ops::search::SearchDirection,
     ) -> Option<Position> {
         let matcher = CaseInsensitiveQuery::new(query)?;
-        use crate::ops::search::SearchDirection;
         match direction {
             SearchDirection::Forward => self.search_forward(&matcher),
             SearchDirection::Reverse => self.search_reverse(&matcher),
@@ -108,10 +107,10 @@ impl TableView {
             }
             (Axis::Row, Direction::Backward) => position.row = position.row.checked_sub(1)?,
             (Axis::Column, Direction::Forward) => {
-                position.column = position.column.saturating_add(1)
+                position.column = position.column.saturating_add(1);
             }
             (Axis::Column, Direction::Backward) => {
-                position.column = position.column.checked_sub(1)?
+                position.column = position.column.checked_sub(1)?;
             }
         }
         Some(position)
@@ -125,10 +124,11 @@ impl TableView {
     }
 
     fn next_search_position(&self, position: Position) -> Option<Position> {
-        if position.column + 1 < self.column_count() {
+        let column = position.column.checked_add(1)?;
+        if column < self.column_count() {
             Some(Position {
                 row: position.row,
-                column: position.column + 1,
+                column,
             })
         } else {
             Some(Position {
@@ -139,10 +139,10 @@ impl TableView {
     }
 
     fn previous_search_position(&self, position: Position) -> Option<Position> {
-        if position.column > 0 {
+        if let Some(column) = position.column.checked_sub(1) {
             Some(Position {
                 row: position.row,
-                column: position.column - 1,
+                column,
             })
         } else {
             let row = position.row.checked_sub(1)?;
@@ -154,9 +154,9 @@ impl TableView {
     }
 
     fn last_search_position(&self) -> Option<Position> {
-        (!self.rows.is_empty() && self.column_count() > 0).then_some(Position {
-            row: self.rows.len() - 1,
-            column: self.column_count() - 1,
+        Some(Position {
+            row: self.rows.len().checked_sub(1)?,
+            column: self.column_count().checked_sub(1)?,
         })
     }
 
@@ -199,7 +199,7 @@ impl TableView {
             return true;
         }
         let rendered = self.render_source_cell(source_column, Some(raw));
-        self.search_matches_cell(raw, &rendered, Some(&query))
+        Self::search_matches_cell(raw, &rendered, Some(&query))
     }
 
     #[cfg(all(test, feature = "saved-views"))]
@@ -230,7 +230,6 @@ impl TableView {
     }
 
     pub(super) fn search_matches_cell(
-        &self,
         raw: &str,
         rendered: &str,
         query: Option<&CaseInsensitiveQuery<'_>>,
@@ -243,5 +242,16 @@ impl TableView {
         } else {
             query.matches(raw) || query.matches(rendered)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TableView;
+    use crate::view::Viewport;
+    #[test]
+    fn empty_table_has_no_last_search_position() {
+        let view = TableView::classify(Vec::new(), Viewport::new(1, 1));
+        assert_eq!(view.last_search_position(), None);
     }
 }

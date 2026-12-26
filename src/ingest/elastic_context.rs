@@ -42,13 +42,13 @@ fn resolve_selected_connection(target: &ElasticContextTarget) -> anyhow::Result<
         anyhow::bail!("invalid Elasticsearch context reference");
     };
     let config = ConfigFile::load_with_options(None, None)
-        .map_err(|error| safe_resolution_error(error, &identity))?;
+        .map_err(|error| safe_resolution_error(&error, &identity))?;
     let context_name = context
         .as_deref()
         .unwrap_or_else(|| config.current_context_name());
     let selected = config
         .context(context_name)
-        .map_err(|error| safe_resolution_error(error, &identity))?;
+        .map_err(|error| safe_resolution_error(&error, &identity))?;
     let service = selected.elasticsearch.as_ref().ok_or_else(|| {
         anyhow::anyhow!("{identity}: selected context has no Elasticsearch service")
     })?;
@@ -56,7 +56,7 @@ fn resolve_selected_connection(target: &ElasticContextTarget) -> anyhow::Result<
     // unselected service's credential and URL resolvers inert.
     let resolved = service
         .resolve()
-        .map_err(|error| safe_resolution_error(error, &identity))?;
+        .map_err(|error| safe_resolution_error(&error, &identity))?;
     let client = super::elasticsearch::build_context_client(&resolved.url, resolved.auth)
         .map_err(|error| anyhow::anyhow!("{identity}: {error}"))?;
     Ok(ContextConnection {
@@ -65,7 +65,7 @@ fn resolve_selected_connection(target: &ElasticContextTarget) -> anyhow::Result<
     })
 }
 
-fn safe_resolution_error(error: elasticrc::Error, identity: &str) -> anyhow::Error {
+fn safe_resolution_error(error: &elasticrc::Error, identity: &str) -> anyhow::Error {
     // Dependency errors may contain endpoints, inline values, command output,
     // or resolver expressions. Never retain them as an anyhow source chain.
     let stage = match error {
@@ -162,7 +162,7 @@ mod tests {
             },
         ];
         for error in errors {
-            let safe = safe_resolution_error(error, ".production.elasticsearch://logs-*");
+            let safe = safe_resolution_error(&error, ".production.elasticsearch://logs-*");
             assert!(!format!("{safe:#}").contains(sentinel));
             assert!(!format!("{safe:?}").contains(sentinel));
             assert!(safe.source().is_none());

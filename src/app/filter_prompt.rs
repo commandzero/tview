@@ -103,7 +103,9 @@ impl FilterPrompt {
             .iter()
             .position(|kind| *kind == self.selected_kind)
             .unwrap_or(0);
-        self.selected_kind = self.enabled_kinds[(current + 1) % self.enabled_kinds.len()];
+        if let Some(&next) = self.enabled_kinds.iter().cycle().skip(current).nth(1) {
+            self.selected_kind = next;
+        }
         self.error = None;
     }
 }

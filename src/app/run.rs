@@ -14,7 +14,7 @@ use crate::{cli, ingest, output, projection, theme, ui, view};
 pub(crate) fn run_batch(
     config: &cli::Config,
     format: output::OutputFormat,
-    theme_load: theme::ThemeLoad,
+    theme_load: &theme::ThemeLoad,
 ) -> anyhow::Result<()> {
     let requirements = output::requirements(format, config.color)?;
     #[cfg(feature = "saved-views")]
@@ -59,7 +59,7 @@ pub(crate) fn run_batch(
     )?;
     #[cfg(feature = "saved-views")]
     emit_saved_view_warnings(&invocation);
-    emit_theme_warnings(&theme_load);
+    emit_theme_warnings(theme_load);
     emit_diagnostics(&frozen.diagnostics);
     if opened.store.result_is_partial() {
         eprintln!("warning: source returned a partial result");

@@ -46,6 +46,10 @@ fn page_motion_uses_viewport_size() {
     assert_eq!(view.cursor().row, 6);
     view.page_by(-1, 0, 1);
     assert_eq!(view.cursor().row, 3);
+    view.page_by(isize::MAX, 0, usize::MAX);
+    assert_eq!(view.cursor().row, 6);
+    view.page_by(isize::MIN, 0, usize::MAX);
+    assert_eq!(view.cursor().row, 0);
 }
 
 #[test]

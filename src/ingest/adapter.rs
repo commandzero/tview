@@ -49,12 +49,15 @@ pub struct RelationCatalogEntry {
 }
 
 impl RelationCatalogEntry {
+    #[must_use]
     pub fn is_selectable(&self) -> bool {
         matches!(self.availability, RelationAvailability::Selectable)
     }
 }
 
 pub trait RelationOpener {
+    /// # Errors
+    /// Returns an error if the relation cannot be selected or opened.
     fn open_relation(&mut self, name: &str) -> anyhow::Result<OpenedTable>;
 }
 
@@ -65,6 +68,7 @@ pub struct OpenedSource {
 }
 
 impl OpenedSource {
+    #[must_use]
     pub fn implicit(table: OpenedTable) -> Self {
         Self {
             relations: vec![RelationCatalogEntry {
@@ -77,6 +81,7 @@ impl OpenedSource {
         }
     }
 
+    #[must_use]
     pub fn relational(
         relations: Vec<RelationCatalogEntry>,
         selected: Option<OpenedTable>,
@@ -89,6 +94,7 @@ impl OpenedSource {
         }
     }
 
+    #[must_use]
     pub fn list_relations(&self) -> &[RelationCatalogEntry] {
         &self.relations
     }
@@ -99,10 +105,13 @@ impl OpenedSource {
             .filter(|relation| relation.is_selectable())
     }
 
+    #[must_use]
     pub fn has_selected_table(&self) -> bool {
         self.tables.len() == 1
     }
 
+    /// # Errors
+    /// Returns an error if the relation cannot be selected or opened.
     pub fn open_relation(&mut self, name: &str) -> anyhow::Result<()> {
         let Some(entry) = self
             .relations
@@ -124,6 +133,8 @@ impl OpenedSource {
         Ok(())
     }
 
+    /// # Errors
+    /// Returns an error if no unique implicit result can be opened.
     pub fn into_implicit_table(mut self) -> anyhow::Result<OpenedTable> {
         if self.tables.is_empty() {
             let selectable = self
@@ -148,12 +159,15 @@ impl OpenedSource {
 pub trait SourceAdapter {
     fn format(&self) -> InputFormat;
     fn probe(&self, source: &InputSource, sample: &[u8]) -> ProbeResult;
+    /// # Errors
+    /// Returns an error if the source cannot be read or interpreted with the supplied options.
     fn open(&self, source: InputSource, options: &OpenOptions) -> anyhow::Result<OpenedSource>;
 }
 
 pub struct FormatResolver;
 
 impl FormatResolver {
+    #[must_use]
     pub fn resolve(requested: InputFormat, source: &InputSource, sample: &[u8]) -> InputFormat {
         if requested != InputFormat::Auto {
             return requested;
@@ -194,6 +208,8 @@ pub(crate) fn validate_elasticsearch_parsing_options(options: &OpenOptions) -> a
     Ok(())
 }
 
+/// # Errors
+/// Returns an error if format detection, option validation, or the selected adapter fails.
 pub fn open_source(source: InputSource, options: &OpenOptions) -> anyhow::Result<OpenedSource> {
     if let Some(target) = source.elastic_context() {
         target.validate()?;
@@ -219,71 +235,7 @@ pub fn open_source(source: InputSource, options: &OpenOptions) -> anyhow::Result
             "Elasticsearch input requires an HTTP(S) endpoint or Elastic CLI context target"
         );
     }
-    let detected = match &source {
-        InputSource::Path(path) => {
-            let mut sample = Vec::new();
-            std::fs::File::open(path)?
-                .take(64 * 1024)
-                .read_to_end(&mut sample)?;
-            resolve_format(options, &source, &sample)
-        }
-        InputSource::Stdin => {
-            // Stdin is consumed exactly once by the selected adapter. With no
-            // explicit or saved-view format, preserve the historical
-            // delimited default rather than attempting a destructive probe.
-            if options.format == InputFormat::Auto {
-                InputFormat::Delimited
-            } else {
-                options.format
-            }
-        }
-        InputSource::StreamingStdin(input) => {
-            if options.format != InputFormat::Auto {
-                options.format
-            } else {
-                input.wait_for_probe_sample()?;
-                let snapshot = input.snapshot(false)?;
-                let sample_len = snapshot.bytes.len().min(64 * 1024);
-                resolve_format(options, &source, &snapshot.bytes[..sample_len])
-            }
-        }
-        InputSource::Url(url) => {
-            if options.format != InputFormat::Auto {
-                options.format
-            } else if url.scheme().eq_ignore_ascii_case("libsql") {
-                #[cfg(feature = "sqlite")]
-                {
-                    InputFormat::Sqlite
-                }
-                #[cfg(not(feature = "sqlite"))]
-                {
-                    anyhow::bail!("URL scheme 'libsql' requires a build with SQLite support")
-                }
-            } else if matches!(url.scheme(), "http" | "https") {
-                anyhow::bail!(
-                    "remote HTTP(S) target '{}' requires an explicit --format",
-                    source.safe_identity()
-                )
-            } else {
-                anyhow::bail!(
-                    "URL scheme '{}' has no registered input format",
-                    url.scheme()
-                )
-            }
-        }
-        InputSource::ElasticContext(_) => {
-            #[cfg(feature = "elasticsearch")]
-            {
-                InputFormat::Elasticsearch
-            }
-            #[cfg(not(feature = "elasticsearch"))]
-            {
-                anyhow::bail!(
-                    "Elastic CLI context sources require a build with Elasticsearch support"
-                )
-            }
-        }
-    };
+    let detected = detect_source_format(&source, options)?;
     // A JSON Pointer is itself an explicit request for structured parsing. If
     // auto-detection cannot identify JSON/NDJSON, prefer JSON so the option is
     // either honored or produces a parse error instead of being silently
@@ -342,7 +294,7 @@ pub fn open_source(source: InputSource, options: &OpenOptions) -> anyhow::Result
         InputFormat::Sqlite => SqliteAdapter.open(source, &effective_options),
         #[cfg(feature = "elasticsearch")]
         InputFormat::Elasticsearch => ElasticsearchAdapter.open(source, &effective_options),
-        InputFormat::Auto => unreachable!("auto format must be resolved"),
+        InputFormat::Auto => anyhow::bail!("input format could not be resolved"),
     }?;
     if !sqlite && !elasticsearch {
         opened.tables = opened
@@ -357,6 +309,77 @@ pub fn open_source(source: InputSource, options: &OpenOptions) -> anyhow::Result
         }
     }
     Ok(opened)
+}
+
+fn detect_source_format(
+    source: &InputSource,
+    options: &OpenOptions,
+) -> anyhow::Result<InputFormat> {
+    Ok(match source {
+        InputSource::Path(path) => {
+            let mut sample = Vec::new();
+            std::fs::File::open(path)?
+                .take(64 * 1024)
+                .read_to_end(&mut sample)?;
+            resolve_format(options, source, &sample)
+        }
+        InputSource::Stdin => {
+            // Stdin is consumed exactly once by the selected adapter. With no
+            // explicit or saved-view format, preserve the historical
+            // delimited default rather than attempting a destructive probe.
+            if options.format == InputFormat::Auto {
+                InputFormat::Delimited
+            } else {
+                options.format
+            }
+        }
+        InputSource::StreamingStdin(input) => {
+            if options.format == InputFormat::Auto {
+                input.wait_for_probe_sample()?;
+                let snapshot = input.snapshot(false)?;
+                let sample = snapshot.bytes.get(..64 * 1024).unwrap_or(&snapshot.bytes);
+                resolve_format(options, source, sample)
+            } else {
+                options.format
+            }
+        }
+        InputSource::Url(url) => {
+            if options.format != InputFormat::Auto {
+                options.format
+            } else if url.scheme().eq_ignore_ascii_case("libsql") {
+                #[cfg(feature = "sqlite")]
+                {
+                    InputFormat::Sqlite
+                }
+                #[cfg(not(feature = "sqlite"))]
+                {
+                    anyhow::bail!("URL scheme 'libsql' requires a build with SQLite support")
+                }
+            } else if matches!(url.scheme(), "http" | "https") {
+                anyhow::bail!(
+                    "remote HTTP(S) target '{}' requires an explicit --format",
+                    source.safe_identity()
+                )
+            } else {
+                anyhow::bail!(
+                    "URL scheme '{}' has no registered input format",
+                    url.scheme()
+                )
+            }
+        }
+        InputSource::ElasticContext(_) => {
+            #[cfg(feature = "elasticsearch")]
+            {
+                InputFormat::Elasticsearch
+            }
+            #[cfg(not(feature = "elasticsearch"))]
+            {
+                anyhow::bail!(
+                    "Elastic CLI context sources require a build with Elasticsearch support"
+                )
+            }
+        }
+    })
 }
 
 fn apply_file_source_query(
@@ -445,13 +468,13 @@ fn resolve_source_column(
     definition: &TableDefinition,
     key: &str,
 ) -> anyhow::Result<crate::table::ColumnId> {
-    if let Some((index, _)) = definition
+    if let Some((_, column)) = definition
         .columns
         .iter()
         .enumerate()
         .find(|(index, _)| definition.canonical_column_key(*index).as_deref() == Some(key))
     {
-        return Ok(definition.columns[index].id);
+        return Ok(column.id);
     }
     let matches = definition
         .columns

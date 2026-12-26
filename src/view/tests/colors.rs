@@ -68,7 +68,7 @@ fn color_demand_profiles_only_dependent_rules_and_uses_offscreen_typed_extrema()
                 Row::new(
                     RowId {
                         generation,
-                        ordinal: ordinal as u64,
+                        ordinal: crate::table::size_u64(ordinal),
                     },
                     vec![CellValue::Integer(value)],
                 )
@@ -243,7 +243,7 @@ view:
         matches!(&code_rules[0], ConditionalColorRule::Match { entries }
             if matches!((&entries[0].value, &entries[1].value),
                 (ConditionalValue::String(string), ConditionalValue::Number(number))
-                if string == "10" && *number == 10.0))
+                if string == "10" && number.to_bits() == 10.0_f64.to_bits()))
     );
 }
 
@@ -272,7 +272,7 @@ fn theme_foregrounds(view: &mut TableView) -> Vec<Option<ratatui::style::Color>>
 fn column_info_format_changes_keep_identifier_foreground_on_rendered_value() {
     let mut view = TableView::classify(rows(&[&["Name"], &["alpha"]]), Viewport::new(10, 1));
     let parsed = crate::saved_views::parse_saved_view_yaml(
-        r#"
+        r"
 name: identifiers
 filenames: [data.csv]
 source: {}
@@ -284,7 +284,7 @@ view:
       colors:
         - identifiers:
             colors: auto
-"#,
+",
     )
     .expect("parse");
     view.install_saved_binding(parsed.view.view, true);
@@ -314,7 +314,7 @@ fn identifier_colors_are_stable_for_unique_rendered_values() {
         Viewport::new(10, 1),
     );
     let parsed = crate::saved_views::parse_saved_view_yaml(
-        r#"
+        r"
 name: identifiers
 filenames: [data.csv]
 source: {}
@@ -324,7 +324,7 @@ view:
       type: ip
       colors:
         - identifiers: {}
-"#,
+",
     )
     .expect("parse");
     view.install_saved_binding(parsed.view.view, true);
@@ -351,7 +351,7 @@ fn restored_view_settings_keep_identifier_foregrounds() {
         Viewport::new(10, 1),
     );
     let parsed = crate::saved_views::parse_saved_view_yaml(
-        r#"
+        r"
 name: identifiers
 filenames: [data.csv]
 source: {}
@@ -361,7 +361,7 @@ view:
       type: ip
       colors:
         - identifiers: {}
-"#,
+",
     )
     .expect("parse");
     view.install_saved_binding(parsed.view.view, true);

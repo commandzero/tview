@@ -49,7 +49,7 @@ fn startup_opens_and_binds_the_same_selected_document_after_an_on_disk_edit() {
     };
     let first = AppStartup::new(&config, theme(), &selected).open(
         source.clone(), None, |source, options| {
-            assert_eq!(options.limit.map(|limit| limit.get()), Some(1));
+            assert_eq!(options.limit.map(std::num::NonZero::get), Some(1));
             std::fs::write(
                 &view_path,
                 "name: chosen\nfilenames: ['*']\nsource:\n  limit: 2\nview:\n  columns:\n    Name: {label: CHANGED, format: lowercase}\n",
@@ -66,7 +66,7 @@ fn startup_opens_and_binds_the_same_selected_document_after_an_on_disk_edit() {
             .view
             .committed_open_options()
             .and_then(|options| options.limit)
-            .map(|limit| limit.get()),
+            .map(std::num::NonZero::get),
         Some(1),
     );
     assert_eq!(
@@ -93,7 +93,7 @@ fn startup_opens_and_binds_the_same_selected_document_after_an_on_disk_edit() {
             .view
             .committed_open_options()
             .and_then(|options| options.limit)
-            .map(|limit| limit.get()),
+            .map(std::num::NonZero::get),
         Some(2),
     );
     assert_eq!(startup_projection_row_count(&second), 2);

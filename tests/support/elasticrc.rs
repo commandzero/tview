@@ -44,6 +44,9 @@ impl Default for Fixture {
 }
 
 impl Fixture {
+    #[must_use]
+    /// # Panics
+    /// Panics if the temporary home or configuration directory cannot be created.
     pub fn new() -> Self {
         let root = tempfile::tempdir().expect("context fixture");
         let home = root.path().join("home");
@@ -63,17 +66,21 @@ impl Fixture {
         Self::write_at(&self.config, current, contexts);
     }
 
+    /// # Panics
+    /// Panics if the context file cannot be serialized or written.
     pub fn write_at(path: &Path, current: &str, contexts: Value) {
         std::fs::write(
             path,
-            serde_json::to_vec(&json!({
-                "current_context": current, "contexts": contexts,
-            }))
+            serde_json::to_vec(&Value::Object(serde_json::Map::from_iter([
+                ("current_context".to_owned(), Value::from(current)),
+                ("contexts".to_owned(), contexts),
+            ])))
             .unwrap(),
         )
         .unwrap();
     }
 
+    #[must_use]
     pub fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tview"));
         command.current_dir(self.root.path());
@@ -89,19 +96,26 @@ impl Fixture {
         command
     }
 
+    #[must_use]
+    /// # Panics
+    /// Panics if the test binary cannot run.
     pub fn run(&self, args: &[&str]) -> Output {
         self.command().args(args).output().expect("run tview")
     }
 
-    pub fn view(&self, name: &str, contents: &str) -> PathBuf {
+    /// # Panics
+    /// Panics if the saved view cannot be written.
+    pub fn view(&self, name: &str, contents: &str) {
         let views = self.xdg.join("tview/views");
         std::fs::create_dir_all(&views).unwrap();
         let path = views.join(format!("{name}.yml"));
-        std::fs::write(&path, contents).unwrap();
-        path
+        std::fs::write(path, contents).unwrap();
     }
 
     #[cfg(unix)]
+    #[must_use]
+    /// # Panics
+    /// Panics if the executable fixture cannot be created.
     pub fn resolver(&self, name: &str, body: &str) -> String {
         use std::os::unix::fs::PermissionsExt;
         let path = self.root.path().join(name);
@@ -111,6 +125,7 @@ impl Fixture {
     }
 
     #[cfg(unix)]
+    #[must_use]
     pub fn shell_environment(&self) -> String {
         let removals = TRANSPORT_ENV
             .iter()
@@ -122,6 +137,7 @@ impl Fixture {
     }
 }
 
+#[must_use]
 pub fn service(endpoint: &str, auth: Option<Value>) -> Value {
     let mut service = json!({ "url": endpoint });
     if let Some(auth) = auth {
@@ -130,6 +146,8 @@ pub fn service(endpoint: &str, auth: Option<Value>) -> Value {
     json!({ "elasticsearch": service })
 }
 
+/// # Panics
+/// Panics if the command failed.
 pub fn success(output: &Output) {
     assert!(
         output.status.success(),
@@ -139,6 +157,8 @@ pub fn success(output: &Output) {
     );
 }
 
+/// # Panics
+/// Panics if the command did not exit with code 1 and a diagnostic only.
 pub fn preparation_failure(output: &Output) {
     assert_eq!(
         output.status.code(),
@@ -154,6 +174,8 @@ pub fn preparation_failure(output: &Output) {
     assert!(!output.stderr.is_empty(), "missing preparation diagnostic");
 }
 
+/// # Panics
+/// Panics if a secret appears in either output stream.
 pub fn no_secrets(output: &Output, secrets: &[&str]) {
     for secret in secrets {
         assert!(
@@ -167,6 +189,7 @@ pub fn no_secrets(output: &Output, secrets: &[&str]) {
     }
 }
 
+#[must_use]
 pub fn authorization(request: &str) -> Option<&str> {
     request.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
@@ -175,6 +198,9 @@ pub fn authorization(request: &str) -> Option<&str> {
     })
 }
 
+#[must_use]
+/// # Panics
+/// Panics if the request has no JSON body with a string query.
 pub fn request_query(request: &str) -> String {
     let body = request.split_once("\r\n\r\n").expect("HTTP body").1;
     serde_json::from_str::<Value>(body).unwrap()["query"]
@@ -183,6 +209,7 @@ pub fn request_query(request: &str) -> String {
         .to_owned()
 }
 
+#[must_use]
 pub fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
 }
@@ -197,17 +224,14 @@ pub struct TlsServer {
 
 #[cfg(unix)]
 impl TlsServer {
-    pub fn start() -> Self {
-        use std::io::{BufRead, BufReader};
-        use std::process::Stdio;
-        let root = tempfile::tempdir().unwrap();
-        let ca = root.path().join("ca.pem");
-        let ca_key = root.path().join("ca.key");
-        let certificate = root.path().join("localhost.pem");
-        let key = root.path().join("localhost.key");
-        let request = root.path().join("localhost.csr");
-        let ca_config = root.path().join("ca.cnf");
-        let leaf_config = root.path().join("localhost.cnf");
+    fn generate_certificates(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let ca = root.join("ca.pem");
+        let ca_key = root.join("ca.key");
+        let certificate = root.join("localhost.pem");
+        let key = root.join("localhost.key");
+        let request = root.join("localhost.csr");
+        let ca_config = root.join("ca.cnf");
+        let leaf_config = root.join("localhost.cnf");
         // Use a dedicated signing CA and a server-authentication leaf; trusting
         // a CA certificate as the server leaf is rejected by macOS TLS policy.
         std::fs::write(&ca_config, "[req]\ndistinguished_name=dn\nx509_extensions=ca\nprompt=no\n[dn]\nCN=Tview Context Test CA\n[ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n").unwrap();
@@ -264,7 +288,18 @@ impl TlsServer {
             "openssl leaf: {}",
             String::from_utf8_lossy(&signed_leaf.stderr)
         );
-        let script = r#"
+        (ca, certificate, key)
+    }
+
+    #[must_use]
+    /// # Panics
+    /// Panics if certificate generation or the Python TLS listener fails.
+    pub fn start() -> Self {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+        let root = tempfile::tempdir().unwrap();
+        let (ca, certificate, key) = Self::generate_certificates(root.path());
+        let script = r"
 import ssl, socket, sys
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 context.load_cert_chain(sys.argv[1], sys.argv[2])
@@ -292,7 +327,7 @@ while True:
             stream.sendall(b'HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: ' + str(len(body)).encode() + b'\r\n\r\n' + body)
     except (ssl.SSLError, OSError):
         connection.close()
-"#;
+";
         let mut child = Command::new("python3")
             .args(["-u", "-c", script])
             .arg(&certificate)

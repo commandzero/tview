@@ -50,7 +50,7 @@ impl TableStore for CountingColorStore {
         Ok(IndexProgress {
             row_count: self.row_count(),
             schema_delta: SchemaDelta::default(),
-            bytes_scanned: self.indexed as u64,
+            bytes_scanned: crate::table::size_u64(self.indexed),
         })
     }
 
@@ -62,16 +62,16 @@ impl TableStore for CountingColorStore {
         self.exact_scans.fetch_add(1, Ordering::SeqCst);
         if request.direction == ScanDirection::Forward && request.max_rows > 0 {
             self.ensure_indexed_through(RowIndex(
-                request.start.0.saturating_add(request.max_rows - 1),
+                request.start.0.saturating_add(request.max_rows.abs_diff(1)),
             ))?;
         }
         let mut index = request.start.0;
         let mut visited = 0;
-        while visited < request.max_rows {
+        for count in 1..=request.max_rows {
             let Some(row) = self.rows.get(index) else {
                 break;
             };
-            visited += 1;
+            visited = count;
             if visitor.visit(RowIndex(index), row).is_break() {
                 return Ok(ScanProgress {
                     visited,
@@ -80,8 +80,8 @@ impl TableStore for CountingColorStore {
                 });
             }
             match request.direction {
-                ScanDirection::Forward => index += 1,
-                ScanDirection::Reverse if index > 0 => index -= 1,
+                ScanDirection::Forward => index = crate::table::next_row_index(index)?,
+                ScanDirection::Reverse if index > 0 => index = index.abs_diff(1),
                 ScanDirection::Reverse => {
                     return Ok(ScanProgress {
                         visited,
@@ -104,7 +104,7 @@ impl TableStore for CountingColorStore {
     }
 }
 
-fn counted_view(typed: bool) -> (TableView, Arc<AtomicUsize>) {
+fn counted_view(typed: bool) -> anyhow::Result<(TableView, Arc<AtomicUsize>)> {
     let generation = SourceGeneration::new();
     let exact_scans = Arc::new(AtomicUsize::new(0));
     let rows = [50, 1, 100, 75]
@@ -114,7 +114,7 @@ fn counted_view(typed: bool) -> (TableView, Arc<AtomicUsize>) {
             Row::new(
                 RowId {
                     generation,
-                    ordinal: ordinal as u64,
+                    ordinal: crate::table::size_u64(ordinal),
                 },
                 vec![if typed {
                     CellValue::Integer(value)
@@ -158,30 +158,31 @@ fn counted_view(typed: bool) -> (TableView, Arc<AtomicUsize>) {
         object_mode: None,
         warnings: Vec::new(),
     };
-    let mut view = TableView::from_opened_table(opened, Viewport::new(1, 1)).expect("open view");
-    install_gradient(&mut view);
+    let mut view = TableView::from_opened_table(opened, Viewport::new(1, 1))?;
+    install_gradient(&mut view)?;
     exact_scans.store(0, Ordering::SeqCst);
-    (view, exact_scans)
+    Ok((view, exact_scans))
 }
 
-fn install_gradient(view: &mut TableView) {
+fn install_gradient(view: &mut TableView) -> anyhow::Result<()> {
     let saved = crate::saved_views::parse_saved_view_yaml(
         "name: gradient\nfilenames: ['*']\nsource: {}\nview:\n  columns:\n    value:\n      colors:\n        - gradient:\n            mode: auto\n            steps: 4\n            colors: ['#000000FF', '#FFFFFFFF']\n",
     )
-    .expect("gradient saved view");
+    ?;
     view.install_saved_binding(saved.view.view, true);
+    Ok(())
 }
 
 fn foreground(view: &mut TableView, row: usize) -> Option<Color> {
     view.prepare_conditional_colors(&crate::theme::default_theme());
-    let rendered = view.rendered_visible_row(row).expect("visible row");
-    view.source_cell_style_context(row, 0, &rendered[0], None)
+    let rendered = view.rendered_visible_row(row)?;
+    view.source_cell_style_context(row, 0, rendered.first()?, None)
         .conditional_color
 }
 
 #[test]
 fn exact_typed_color_facts_survive_resident_scroll_without_another_scan() {
-    let (mut view, exact_scans) = counted_view(true);
+    let (mut view, exact_scans) = counted_view(true).unwrap();
     assert_eq!(foreground(&mut view, 0), Some(Color::Rgb(85, 85, 85)));
     assert_eq!(
         view.rows().len(),
@@ -200,7 +201,7 @@ fn exact_typed_color_facts_survive_resident_scroll_without_another_scan() {
 
 #[test]
 fn exact_text_profile_reuses_scan_but_refreshes_resident_scalar_extrema() {
-    let (mut view, exact_scans) = counted_view(false);
+    let (mut view, exact_scans) = counted_view(false).unwrap();
     assert_eq!(foreground(&mut view, 0), Some(Color::Rgb(0, 0, 0)));
 
     view.ensure_source_indexed_through(3)
@@ -222,7 +223,7 @@ fn resident_sort_and_filter_keep_complete_color_domain() {
         vec!["75".to_owned()],
     ];
     let mut view = TableView::classify(rows, Viewport::new(4, 1));
-    install_gradient(&mut view);
+    install_gradient(&mut view).unwrap();
     assert_eq!(foreground(&mut view, 0), Some(Color::Rgb(85, 85, 85)));
     view.sort_current_column(SortMode::Numeric, SortDirection::Descending);
     let sorted = view.visible_rows_vec();

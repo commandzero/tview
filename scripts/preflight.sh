@@ -2,6 +2,9 @@
 set -euo pipefail
 repo_root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$repo_root"
+if [ "${1:-}" = rust-lint ]; then
+  exec bash scripts/rust-lint.sh
+fi
 # shellcheck source=scripts/tools-versions.sh
 source scripts/tools-versions.sh
 mode=${1:-all}
@@ -27,13 +30,11 @@ specs() {
 }
 rust_checks() {
   rust fmt --all --check
-  rust clippy --locked --all-targets --all-features -- -D warnings
+  bash scripts/rust-lint.sh
+  export CARGO_BUILD_WARNINGS=deny
   rust test --locked --quiet
   rust test --locked --no-default-features --quiet
   rust test --locked --all-features --quiet
-  for feature in saved-views sqlite elasticsearch; do
-    rust clippy --locked --no-default-features --features "$feature" --all-targets --quiet -- -D warnings
-  done
 }
 pr_contract() {
   local pattern='^(feat|fix|docs|refactor|perf|test|build|ci|chore|revert)(\([^)]+\))?!?: .+'
@@ -74,5 +75,5 @@ case "$mode" in
   pr) pr_contract "${2:?Base commit required}" "${3:?Head commit required}" ;;
   scope) code_scope "${2:?Base commit required}" "${3:?Head commit required}" ;;
   all) docs; shell_checks; specs; rust_checks ;;
-  *) echo "Usage: $0 [all|docs|scripts|specs|rust|msrv|platform|elasticsearch|pr BASE HEAD|scope BASE HEAD]" >&2; exit 2 ;;
+  *) echo "Usage: $0 [all|rust-lint|docs|scripts|specs|rust|msrv|platform|elasticsearch|pr BASE HEAD|scope BASE HEAD]" >&2; exit 2 ;;
 esac

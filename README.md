@@ -77,3 +77,15 @@ JSON exports contain displayed strings, including saved-view formatting. See the
 The [documentation index](docs/index.md) lists every guide.
 Tview retains Tabview's [MIT license](LICENCE.md) and
 [contributor credits](docs/credits.md).
+
+## Rust lint checks
+
+Run `bash scripts/preflight.sh rust-lint` with Rust 1.97.1 and Clippy installed via rustup.
+The checks cover the workspace, all targets and all features. Compiler warnings,
+Clippy warnings, pedantic findings and 13 selected restrictions block preflight.
+Nursery suggestions are reported separately and may remain open.
+
+Keep the four exceptions in `clippy.toml` limited to tests. Preserve behavior
+when fixing findings. If a lint misses a proven invariant, scope the exception
+to that lint and the smallest relevant item, and document the reason in code.
+Blanket suppressions are prohibited.

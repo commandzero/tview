@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 impl TableView {
+    #[must_use]
     pub fn classify(rows: Vec<Vec<String>>, viewport: Viewport) -> Self {
         let has_header = rows.len() > 1
             && rows
@@ -95,6 +96,8 @@ impl TableView {
         }
     }
 
+    /// # Errors
+    /// Returns an error if initial indexing or loading the table fails.
     pub fn from_opened_table(mut opened: OpenedTable, viewport: Viewport) -> anyhow::Result<Self> {
         let header_visible = opened.definition.relation.header_visible;
         let generation = opened.definition.generation;

@@ -11,9 +11,9 @@ use serde_json::Value;
 
 use crate::table::{
     CellValue, ColumnDefinition, ColumnId, ColumnSourceIdentity, InMemoryTable, IndexProgress,
-    RelationMetadata, Row, RowCount, RowId, RowIndex, RowVisitor, ScanDirection, ScanProgress,
-    ScanRequest, SchemaDelta, SchemaState, SourceGeneration, TableDefinition, TableStore,
-    TypeOrigin, TypeWidening,
+    RelationMetadata, Row, RowCount, RowId, RowIndex, RowVisitor, ScanProgress, ScanRequest,
+    SchemaDelta, SchemaState, SourceGeneration, TableDefinition, TableStore, TypeOrigin,
+    TypeWidening,
 };
 
 use super::adapter::{OpenedSource, OpenedTable, ProbeResult, SourceAdapter};
@@ -30,12 +30,14 @@ pub struct JsonAdapter {
 }
 
 impl JsonAdapter {
+    #[must_use]
     pub fn json() -> Self {
         Self {
             format: InputFormat::Json,
         }
     }
 
+    #[must_use]
     pub fn ndjson() -> Self {
         Self {
             format: InputFormat::Ndjson,
@@ -77,7 +79,7 @@ impl SourceAdapter for JsonAdapter {
             .into());
         }
         if options.preview {
-            return preview::open(source, self.format, options);
+            return preview::open(&source, self.format, options);
         }
         if let InputSource::StreamingStdin(input) = &source {
             return open_streaming_json(input.clone(), source.display_name(), self.format, options);
@@ -133,15 +135,21 @@ fn json_source_fingerprint(path: &Path) -> anyhow::Result<JsonSourceFingerprint>
     let mut file = File::open(path)?;
     let mut hasher = DefaultHasher::new();
     len.hash(&mut hasher);
-    let mut sample = vec![0_u8; JSON_SOURCE_SAMPLE_BYTES as usize];
+    let mut sample = vec![0_u8; usize::try_from(JSON_SOURCE_SAMPLE_BYTES)?];
     let first_len = file.read(&mut sample)?;
-    sample[..first_len].hash(&mut hasher);
+    sample
+        .get(..first_len)
+        .ok_or_else(|| std::io::Error::other("invalid sample length"))?
+        .hash(&mut hasher);
     if len > JSON_SOURCE_SAMPLE_BYTES {
         file.seek(SeekFrom::Start(
             len.saturating_sub(JSON_SOURCE_SAMPLE_BYTES),
         ))?;
         let last_len = file.read(&mut sample)?;
-        sample[..last_len].hash(&mut hasher);
+        sample
+            .get(..last_len)
+            .ok_or_else(|| std::io::Error::other("invalid sample length"))?
+            .hash(&mut hasher);
     }
     Ok(JsonSourceFingerprint {
         len,
@@ -197,10 +205,13 @@ fn parse_json_rows_with_options(
                 options.object_mode_origin,
                 options.object_mode == ObjectMode::Auto && detect_keyed_object(&entries)?,
             )?;
-            let rows = match resolution.table_shape.expect("object table shape") {
+            let rows = match resolution
+                .table_shape
+                .ok_or_else(|| anyhow::anyhow!("missing object table shape"))?
+            {
                 SelectedTableShape::ObjectRecord => vec![flatten_object_record(&entries)?],
                 SelectedTableShape::ObjectEntries => project_object_entries(&entries)?,
-                SelectedTableShape::ArrayRows => unreachable!("object resolved as array"),
+                SelectedTableShape::ArrayRows => anyhow::bail!("object resolved as array"),
             };
             Ok(ParsedJsonRows {
                 rows,
@@ -276,9 +287,16 @@ fn values_are_keyed_object_iter<'a>(sampled: impl ExactSizeIterator<Item = &'a V
             return false;
         };
         for (key, value) in object {
-            *counts
+            let count = counts
                 .entry((key.as_str(), json_value_kind(value)))
-                .or_default() += 1;
+                .or_default();
+            #[expect(
+                clippy::arithmetic_side_effects,
+                reason = "Each object has unique keys, so counts cannot exceed the sample length."
+            )]
+            {
+                *count += 1;
+            }
         }
     }
     let threshold = sample_len.saturating_mul(3).div_ceil(4);
@@ -290,7 +308,11 @@ fn detect_keyed_object(entries: &[RawObjectEntry]) -> anyhow::Result<bool> {
 }
 
 fn decoded_entry_bytes(key: &str, value: &Value) -> anyhow::Result<u64> {
-    Ok(json_encoded_len(key)? + 1 + json_encoded_len(value)?)
+    let bytes = json_encoded_len(value)?;
+    json_encoded_len(key)?
+        .checked_add(1)
+        .and_then(|n| n.checked_add(bytes))
+        .ok_or_else(|| anyhow::anyhow!("JSON entry too large"))
 }
 
 fn detect_decoded_keyed_object(entries: &serde_json::Map<String, Value>) -> anyhow::Result<bool> {
@@ -299,8 +321,8 @@ fn detect_decoded_keyed_object(entries: &serde_json::Map<String, Value>) -> anyh
     }
     let mut sample_len = 0;
     let mut bytes = 0_u64;
-    for (key, value) in entries.iter().take(OBJECT_DETECTION_MAX_ENTRIES) {
-        sample_len += 1;
+    for (n, (key, value)) in (1..).zip(entries.iter().take(OBJECT_DETECTION_MAX_ENTRIES)) {
+        sample_len = n;
         bytes = bytes.saturating_add(decoded_entry_bytes(key, value)?);
         if bytes >= OBJECT_DETECTION_MAX_BYTES {
             break;
@@ -415,7 +437,7 @@ fn json_encoded_len<T: serde::Serialize + ?Sized>(value: &T) -> anyhow::Result<u
     struct ByteCount(u64);
     impl std::io::Write for ByteCount {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.saturating_add(bytes.len() as u64);
+            self.0 = self.0.saturating_add(crate::table::size_u64(bytes.len()));
             Ok(bytes.len())
         }
 
@@ -537,7 +559,7 @@ pub(super) fn open_decoded_toon(
             }
             anyhow::bail!(message);
         }
-        _ => unreachable!("selected shape resolution must match decoded value"),
+        _ => anyhow::bail!("selected shape does not match decoded value"),
     };
     open_json_rows_with_metadata(
         rows,
@@ -574,18 +596,20 @@ fn open_json_rows_with_metadata(
             || options.limit.is_some()
             || !options.source_filters.is_empty());
     let initial_rows = match options.schema_scan {
-        _ if scan_prefix => rows.first().map_or(0, |row| {
-            schema.observe(row);
-            bytes_scanned = row.source_bytes;
-            1
-        }),
+        _ if scan_prefix => {
+            if let Some(row) = rows.first() {
+                schema.observe(row)?;
+                bytes_scanned = row.source_bytes;
+            }
+            usize::from(!rows.is_empty())
+        }
         SchemaScan::Full => rows.len(),
         SchemaScan::Default => {
             let mut count = 0;
-            for row in &rows {
-                schema.observe(row);
+            for (n, row) in (1..).zip(&rows) {
+                schema.observe(row)?;
                 bytes_scanned = bytes_scanned.saturating_add(row.source_bytes);
-                count += 1;
+                count = n;
                 if bytes_scanned >= options.schema_scan_bytes {
                     break;
                 }
@@ -595,7 +619,7 @@ fn open_json_rows_with_metadata(
     };
     if options.schema_scan == SchemaScan::Full && !scan_prefix {
         for row in &rows {
-            schema.observe(row);
+            schema.observe(row)?;
             bytes_scanned = bytes_scanned.saturating_add(row.source_bytes);
         }
     }
@@ -658,8 +682,8 @@ fn open_streaming_json(
         SchemaScan::Default => {
             let mut count = 0;
             let mut bytes = 0_u64;
-            for row in &store.rows {
-                count += 1;
+            for (n, row) in (1..).zip(&store.rows) {
+                count = n;
                 bytes = bytes.saturating_add(row.source_bytes);
                 if bytes >= options.schema_scan_bytes {
                     break;
@@ -668,12 +692,11 @@ fn open_streaming_json(
             count
         }
     };
-    while store.indexed_rows < initial_target {
-        let row = &store.rows[store.indexed_rows];
-        store.schema.observe(row);
+    for row in store.rows.iter().take(initial_target) {
+        store.schema.observe(row)?;
         store.bytes_scanned = store.bytes_scanned.saturating_add(row.source_bytes);
-        store.indexed_rows += 1;
     }
+    store.indexed_rows = initial_target;
     store.schema.assign_initial_labels();
     store.schema_complete = store.input_complete && store.indexed_rows == store.rows.len();
     let definition = TableDefinition {
@@ -783,13 +806,12 @@ impl TableStore for StreamingJsonTable {
             self.rows.len()
         };
         let mut delta = SchemaDelta::default();
-        while self.indexed_rows < target {
-            let row = &self.rows[self.indexed_rows];
-            let observed = self.schema.observe(row);
+        for (n, row) in (1..).zip(&self.rows).take(target).skip(self.indexed_rows) {
+            let observed = self.schema.observe(row)?;
             delta.added_columns.extend(observed.added_columns);
             delta.widened_types.extend(observed.widened_types);
             self.bytes_scanned = self.bytes_scanned.saturating_add(row.source_bytes);
-            self.indexed_rows += 1;
+            self.indexed_rows = n;
         }
         if self.input_complete && self.indexed_rows == self.rows.len() && !self.schema_complete {
             self.schema_complete = true;
@@ -810,11 +832,11 @@ impl TableStore for StreamingJsonTable {
         self.refresh_rows(false)?;
         let mut current = request.start.0;
         let mut visited = 0;
-        while visited < request.max_rows {
+        for count in 1..=request.max_rows {
             let Some(row) = self.typed_row(current) else {
                 break;
             };
-            visited += 1;
+            visited = count;
             if visitor.visit(RowIndex(current), &row).is_break() {
                 return Ok(ScanProgress {
                     visited,
@@ -822,17 +844,14 @@ impl TableStore for StreamingJsonTable {
                     reached_end: false,
                 });
             }
-            match request.direction {
-                ScanDirection::Forward => current += 1,
-                ScanDirection::Reverse if current > 0 => current -= 1,
-                ScanDirection::Reverse => {
-                    return Ok(ScanProgress {
-                        visited,
-                        next: None,
-                        reached_end: true,
-                    });
-                }
-            }
+            let Some(next) = request.direction.advance(current)? else {
+                return Ok(ScanProgress {
+                    visited,
+                    next: None,
+                    reached_end: true,
+                });
+            };
+            current = next;
         }
         let reached_end = current >= self.rows.len();
         Ok(ScanProgress {
@@ -880,7 +899,12 @@ fn parse_available_json_rows(
                 });
             };
             Ok(ParsedJsonRows {
-                rows: parse_ndjson_rows(&bytes[..=end], pointer)?,
+                rows: parse_ndjson_rows(
+                    bytes
+                        .get(..=end)
+                        .ok_or_else(|| anyhow::anyhow!("invalid NDJSON boundary"))?,
+                    pointer,
+                )?,
                 object_mode: None,
                 warnings: Vec::new(),
             })
@@ -924,15 +948,19 @@ impl JsonSchema {
         }
     }
 
-    fn observe(&mut self, row: &FlatRow) -> SchemaDelta {
+    fn observe(&mut self, row: &FlatRow) -> anyhow::Result<SchemaDelta> {
         let mut delta = SchemaDelta::default();
         for (path, value, identity) in &row.cells {
             if let Some(index) = self.indices.get(path).copied() {
-                let widened = self.columns[index].source_type.widen(value.logical_type());
-                if widened != self.columns[index].source_type {
-                    self.columns[index].source_type = widened;
+                let column = self
+                    .columns
+                    .get_mut(index)
+                    .ok_or_else(|| anyhow::anyhow!("invalid JSON column index"))?;
+                let widened = column.source_type.widen(value.logical_type());
+                if widened != column.source_type {
+                    column.source_type = widened;
                     delta.widened_types.push(TypeWidening {
-                        column: self.columns[index].id,
+                        column: column.id,
                         source_type: widened,
                     });
                 }
@@ -942,7 +970,7 @@ impl JsonSchema {
             let mut column = ColumnDefinition {
                 id: ColumnId {
                     generation: self.generation,
-                    ordinal: ordinal as u32,
+                    ordinal: u32::try_from(ordinal)?,
                 },
                 source_identity: identity.clone(),
                 display_name: path.clone(),
@@ -976,7 +1004,7 @@ impl JsonSchema {
             self.columns.push(column.clone());
             delta.added_columns.push(column);
         }
-        delta
+        Ok(delta)
     }
 
     fn assign_initial_labels(&mut self) {
@@ -994,7 +1022,9 @@ impl JsonSchema {
         let mut child_uses_name = false;
         for column in &mut self.columns {
             column.display_name = match &column.source_identity {
-                ColumnSourceIdentity::Positional(index) => format!("Column {}", index + 1),
+                ColumnSourceIdentity::Positional(index) => {
+                    format!("Column {}", crate::table::one_based(*index))
+                }
                 ColumnSourceIdentity::ObjectKey => continue,
                 ColumnSourceIdentity::StructuredPath(path) => {
                     let label = if self.qualified_labels {
@@ -1014,7 +1044,7 @@ impl JsonSchema {
             .iter_mut()
             .find(|column| column.source_identity == ColumnSourceIdentity::ObjectKey)
         {
-            key.display_name = if child_uses_name { "_key" } else { "name" }.to_owned();
+            (if child_uses_name { "_key" } else { "name" }).clone_into(&mut key.display_name);
         }
         self.labels_assigned = true;
     }
@@ -1069,15 +1099,16 @@ fn shortest_nonconflicting_label<'a>(path: &str, used: impl Iterator<Item = &'a 
 }
 
 fn label_segments(path: &str) -> Vec<String> {
-    path.parse::<JsonPointer>()
-        .map(|pointer| {
+    path.parse::<JsonPointer>().map_or_else(
+        |_| vec![path.to_owned()],
+        |pointer| {
             pointer
                 .segments()
                 .iter()
                 .map(|segment| friendly_segment(segment).into_owned())
                 .collect()
-        })
-        .unwrap_or_else(|_| vec![path.to_owned()])
+        },
+    )
 }
 
 fn friendly_segment(segment: &str) -> std::borrow::Cow<'_, str> {
@@ -1098,7 +1129,7 @@ fn friendly_segment(segment: &str) -> std::borrow::Cow<'_, str> {
 fn join_label_suffix(segments: &[String], depth: usize) -> String {
     let start = segments.len().saturating_sub(depth);
     let mut label = String::new();
-    for segment in &segments[start..] {
+    for segment in segments.iter().skip(start) {
         if !label.is_empty() && !segment.starts_with('[') {
             label.push('.');
         }
@@ -1225,7 +1256,7 @@ fn open_lazy_json_object(
             Vec::new(),
             false,
         );
-    };
+    }
 
     match options.schema_scan {
         SchemaScan::Full => {
@@ -1263,9 +1294,9 @@ fn locate_json_pointer(file: &mut File, pointer: Option<&JsonPointer>) -> anyhow
 fn locate_json_segments(file: &mut File, segments: &[String]) -> anyhow::Result<u64> {
     let value_offset = skip_whitespace(file)?
         .ok_or_else(|| anyhow::anyhow!("JSON starting path was not found"))?;
-    if segments.is_empty() {
+    let Some((segment, rest)) = segments.split_first() else {
         return Ok(value_offset);
-    }
+    };
     file.seek(SeekFrom::Start(value_offset))?;
     match read_byte(file)? {
         Some(b'{') => {
@@ -1280,12 +1311,12 @@ fn locate_json_segments(file: &mut File, segments: &[String]) -> anyhow::Result<
                 file.seek(SeekFrom::Start(offset))?;
                 let key = read_json_string(file)?;
                 expect_json_byte(file, b':')?;
-                if key == segments[0] {
-                    return locate_json_segments(file, &segments[1..]);
+                if key == *segment {
+                    return locate_json_segments(file, rest);
                 }
                 skip_json_value(file)?;
                 match read_non_whitespace(file)? {
-                    Some(b',') => continue,
+                    Some(b',') => {}
                     Some(b'}') => break,
                     _ => anyhow::bail!("invalid JSON object separator"),
                 }
@@ -1293,7 +1324,7 @@ fn locate_json_segments(file: &mut File, segments: &[String]) -> anyhow::Result<
             anyhow::bail!("JSON starting path was not found")
         }
         Some(b'[') => {
-            let target = segments[0]
+            let target = segment
                 .parse::<usize>()
                 .map_err(|_| anyhow::anyhow!("JSON Pointer array segment is not an index"))?;
             for index in 0..=target {
@@ -1306,14 +1337,14 @@ fn locate_json_segments(file: &mut File, segments: &[String]) -> anyhow::Result<
                 }
                 file.seek(SeekFrom::Start(offset))?;
                 if index == target {
-                    return locate_json_segments(file, &segments[1..]);
+                    return locate_json_segments(file, rest);
                 }
                 skip_json_value(file)?;
                 if read_non_whitespace(file)? != Some(b',') {
                     anyhow::bail!("JSON starting path was not found");
                 }
             }
-            unreachable!()
+            anyhow::bail!("JSON starting path was not found")
         }
         _ => anyhow::bail!("JSON starting path was not found"),
     }
@@ -1328,7 +1359,7 @@ fn skip_whitespace(file: &mut File) -> anyhow::Result<Option<u64>> {
     loop {
         let offset = file.stream_position()?;
         match read_byte(file)? {
-            Some(byte) if byte.is_ascii_whitespace() => continue,
+            Some(byte) if byte.is_ascii_whitespace() => {}
             Some(_) => {
                 file.seek(SeekFrom::Start(offset))?;
                 return Ok(Some(offset));
@@ -1371,7 +1402,7 @@ fn read_json_string(file: &mut File) -> anyhow::Result<String> {
         }
     }
     let end = file.stream_position()?;
-    let mut encoded = vec![0_u8; end.saturating_sub(start) as usize];
+    let mut encoded = vec![0_u8; usize::try_from(end.saturating_sub(start))?];
     file.seek(SeekFrom::Start(start))?;
     file.read_exact(&mut encoded)?;
     file.seek(SeekFrom::Start(end))?;
@@ -1476,7 +1507,8 @@ impl LazyJsonObjectTable {
         self.ensure_source_unchanged()?;
         let mut file = File::open(&self.path)?;
         file.seek(SeekFrom::Start(entry.value_start))?;
-        let mut bytes = vec![0_u8; entry.value_end.saturating_sub(entry.value_start) as usize];
+        let mut bytes =
+            vec![0_u8; usize::try_from(entry.value_end.saturating_sub(entry.value_start))?];
         file.read_exact(&mut bytes)?;
         Ok(serde_json::from_slice(&bytes)?)
     }
@@ -1555,7 +1587,7 @@ impl LazyJsonObjectTable {
         self.ensure_source_unchanged()?;
 
         let mut next_schema = self.schema.clone();
-        let mut delta = next_schema.observe(&flat);
+        let mut delta = next_schema.observe(&flat)?;
         if next_eof {
             delta.completed = true;
         }
@@ -1645,11 +1677,11 @@ impl TableStore for LazyJsonObjectTable {
     ) -> anyhow::Result<ScanProgress> {
         let mut current = request.start.0;
         let mut visited = 0;
-        while visited < request.max_rows {
+        for count in 1..=request.max_rows {
             let Some(row) = self.row(RowIndex(current))? else {
                 break;
             };
-            visited += 1;
+            visited = count;
             if visitor.visit(RowIndex(current), &row).is_break() {
                 return Ok(ScanProgress {
                     visited,
@@ -1657,17 +1689,14 @@ impl TableStore for LazyJsonObjectTable {
                     reached_end: false,
                 });
             }
-            match request.direction {
-                ScanDirection::Forward => current += 1,
-                ScanDirection::Reverse if current > 0 => current -= 1,
-                ScanDirection::Reverse => {
-                    return Ok(ScanProgress {
-                        visited,
-                        next: None,
-                        reached_end: true,
-                    });
-                }
-            }
+            let Some(next) = request.direction.advance(current)? else {
+                return Ok(ScanProgress {
+                    visited,
+                    next: None,
+                    reached_end: true,
+                });
+            };
+            current = next;
         }
         let reached_end = self.eof && current >= self.entries.len();
         Ok(ScanProgress {
@@ -1766,7 +1795,7 @@ impl LazyJsonArrayTable {
             let mut deserializer = serde_json::Deserializer::from_reader(&mut file);
             let value = Value::deserialize(&mut deserializer)?;
             let flat = flatten_row(&value)?;
-            let observed = self.schema.observe(&flat);
+            let observed = self.schema.observe(&flat)?;
             delta.added_columns.extend(observed.added_columns);
             delta.widened_types.extend(observed.widened_types);
             self.offsets.push(start);
@@ -1831,11 +1860,11 @@ impl TableStore for LazyJsonArrayTable {
     ) -> anyhow::Result<ScanProgress> {
         let mut current = request.start.0;
         let mut visited = 0;
-        while visited < request.max_rows {
+        for count in 1..=request.max_rows {
             let Some(row) = self.row(RowIndex(current))? else {
                 break;
             };
-            visited += 1;
+            visited = count;
             if visitor.visit(RowIndex(current), &row).is_break() {
                 return Ok(ScanProgress {
                     visited,
@@ -1843,17 +1872,14 @@ impl TableStore for LazyJsonArrayTable {
                     reached_end: false,
                 });
             }
-            match request.direction {
-                ScanDirection::Forward => current += 1,
-                ScanDirection::Reverse if current > 0 => current -= 1,
-                ScanDirection::Reverse => {
-                    return Ok(ScanProgress {
-                        visited,
-                        next: None,
-                        reached_end: true,
-                    });
-                }
-            }
+            let Some(next) = request.direction.advance(current)? else {
+                return Ok(ScanProgress {
+                    visited,
+                    next: None,
+                    reached_end: true,
+                });
+            };
+            current = next;
         }
         let reached_end = self.eof && current >= self.offsets.len();
         Ok(ScanProgress {
@@ -1965,9 +1991,11 @@ impl LazyNdjsonTable {
             {
                 break;
             }
-            let document_offset = base_offset.saturating_add(stream.byte_offset() as u64);
+            let document_offset =
+                base_offset.saturating_add(crate::table::size_u64(stream.byte_offset()));
             let Some(document) = stream.next() else {
-                self.scan_offset = base_offset.saturating_add(stream.byte_offset() as u64);
+                self.scan_offset =
+                    base_offset.saturating_add(crate::table::size_u64(stream.byte_offset()));
                 self.eof = true;
                 if !matches!(self.schema.columns.as_slice(), []) {
                     delta.completed = true;
@@ -1980,11 +2008,12 @@ impl LazyNdjsonTable {
                 anyhow::bail!("JSON starting path does not identify an object or array");
             }
             let flat = flatten_row(selected)?;
-            let observed = self.schema.observe(&flat);
+            let observed = self.schema.observe(&flat)?;
             delta.added_columns.extend(observed.added_columns);
             delta.widened_types.extend(observed.widened_types);
             self.offsets.push(document_offset);
-            self.scan_offset = base_offset.saturating_add(stream.byte_offset() as u64);
+            self.scan_offset =
+                base_offset.saturating_add(crate::table::size_u64(stream.byte_offset()));
             self.ensure_source_unchanged()?;
         }
         Ok(delta)
@@ -2050,11 +2079,11 @@ impl TableStore for LazyNdjsonTable {
     ) -> anyhow::Result<ScanProgress> {
         let mut current = request.start.0;
         let mut visited = 0;
-        while visited < request.max_rows {
+        for count in 1..=request.max_rows {
             let Some(row) = self.row(RowIndex(current))? else {
                 break;
             };
-            visited += 1;
+            visited = count;
             if visitor.visit(RowIndex(current), &row).is_break() {
                 return Ok(ScanProgress {
                     visited,
@@ -2062,17 +2091,14 @@ impl TableStore for LazyNdjsonTable {
                     reached_end: false,
                 });
             }
-            match request.direction {
-                ScanDirection::Forward => current += 1,
-                ScanDirection::Reverse if current > 0 => current -= 1,
-                ScanDirection::Reverse => {
-                    return Ok(ScanProgress {
-                        visited,
-                        next: None,
-                        reached_end: true,
-                    });
-                }
-            }
+            let Some(next) = request.direction.advance(current)? else {
+                return Ok(ScanProgress {
+                    visited,
+                    next: None,
+                    reached_end: true,
+                });
+            };
+            current = next;
         }
         let reached_end = self.eof && current >= self.offsets.len();
         Ok(ScanProgress {
@@ -2120,22 +2146,20 @@ fn typed_row_from_flat(
                         .find(|(_, _, identity)| {
                             identity == &ColumnSourceIdentity::Positional(*index)
                         })
-                        .map(|(_, value, _)| value.clone())
-                        .unwrap_or(CellValue::Null),
+                        .map_or(CellValue::Null, |(_, value, _)| value.clone()),
                     _ => CellValue::Null,
                 }
             } else {
                 values
                     .get(path)
-                    .map(|value| (*value).clone())
-                    .unwrap_or(CellValue::Null)
+                    .map_or(CellValue::Null, |value| (*value).clone())
             }
         })
         .collect();
     Row::new(
         RowId {
             generation,
-            ordinal: index as u64,
+            ordinal: crate::table::size_u64(index),
         },
         cells,
     )
@@ -2169,12 +2193,14 @@ impl TableStore for JsonTableStore {
         if !self.preview {
             return None;
         }
-        self.rows.get(row.ordinal as usize).map(|row| {
-            row.cells
-                .iter()
-                .map(|(path, _, _)| self.schema.indices[path])
-                .collect()
-        })
+        self.rows
+            .get(usize::try_from(row.ordinal).ok()?)
+            .and_then(|row| {
+                row.cells
+                    .iter()
+                    .map(|(path, _, _)| self.schema.indices.get(path).copied())
+                    .collect()
+            })
     }
 
     fn generation(&self) -> SourceGeneration {
@@ -2204,13 +2230,12 @@ impl TableStore for JsonTableStore {
     fn ensure_indexed_through(&mut self, index: RowIndex) -> anyhow::Result<IndexProgress> {
         let target = index.0.saturating_add(1).min(self.rows.len());
         let mut delta = SchemaDelta::default();
-        while self.indexed_rows < target {
-            let row = &self.rows[self.indexed_rows];
-            let observed = self.schema.observe(row);
+        for (n, row) in (1..).zip(&self.rows).take(target).skip(self.indexed_rows) {
+            let observed = self.schema.observe(row)?;
             delta.added_columns.extend(observed.added_columns);
             delta.widened_types.extend(observed.widened_types);
             self.bytes_scanned = self.bytes_scanned.saturating_add(row.source_bytes);
-            self.indexed_rows += 1;
+            self.indexed_rows = n;
         }
         if self.indexed_rows == self.rows.len() && !self.complete {
             self.complete = true;
@@ -2230,11 +2255,11 @@ impl TableStore for JsonTableStore {
     ) -> anyhow::Result<ScanProgress> {
         let mut current = request.start.0;
         let mut visited = 0;
-        while visited < request.max_rows {
+        for count in 1..=request.max_rows {
             let Some(row) = self.row(RowIndex(current))? else {
                 break;
             };
-            visited += 1;
+            visited = count;
             if visitor.visit(RowIndex(current), &row).is_break() {
                 return Ok(ScanProgress {
                     visited,
@@ -2242,17 +2267,14 @@ impl TableStore for JsonTableStore {
                     reached_end: false,
                 });
             }
-            match request.direction {
-                ScanDirection::Forward => current += 1,
-                ScanDirection::Reverse if current > 0 => current -= 1,
-                ScanDirection::Reverse => {
-                    return Ok(ScanProgress {
-                        visited,
-                        next: None,
-                        reached_end: true,
-                    });
-                }
-            }
+            let Some(next) = request.direction.advance(current)? else {
+                return Ok(ScanProgress {
+                    visited,
+                    next: None,
+                    reached_end: true,
+                });
+            };
+            current = next;
         }
         let reached_end = current >= self.rows.len();
         Ok(ScanProgress {
@@ -2299,7 +2321,7 @@ mod tests {
         mode: ObjectMode,
         scan_bytes: u64,
     ) -> anyhow::Result<OpenedTable> {
-        let pointer = path.map(|path| path.parse::<JsonPointer>()).transpose()?;
+        let pointer = path.map(str::parse::<JsonPointer>).transpose()?;
         let options = object_options(mode, scan_bytes);
         let parsed = parse_json_rows_with_options(input.as_bytes(), pointer.as_ref(), &options)?;
         open_json_rows_with_metadata(
@@ -2327,7 +2349,7 @@ mod tests {
         let rows = match format {
             InputFormat::Json => parse_json_rows(input.as_bytes(), pointer.as_ref()).unwrap(),
             InputFormat::Ndjson => parse_ndjson_rows(input.as_bytes(), pointer.as_ref()).unwrap(),
-            _ => unreachable!(),
+            _ => panic!("unexpected JSON shape"),
         };
         open_json_rows(
             rows,
@@ -2887,7 +2909,7 @@ mod tests {
 
     #[test]
     fn detector_finishes_crossing_entry_and_caps_sample_at_64() {
-        let huge = "x".repeat(OBJECT_DETECTION_MAX_BYTES as usize);
+        let huge = "x".repeat(usize::try_from(OBJECT_DETECTION_MAX_BYTES).unwrap());
         let input = serde_json::json!({
             "first": {"shared": huge},
             "second": {"shared": 2},
@@ -3067,11 +3089,11 @@ mod tests {
     #[test]
     fn materialized_objects_reject_duplicate_keys_before_interpretation() {
         for mode in [ObjectMode::Auto, ObjectMode::Record, ObjectMode::Entries] {
-            let error =
-                match open_object(r#"{"same":{"v":1},"same":{"v":2}}"#, None, mode, u64::MAX) {
-                    Ok(_) => panic!("duplicate key accepted in {mode}"),
-                    Err(error) => error,
-                };
+            let Err(error) =
+                open_object(r#"{"same":{"v":1},"same":{"v":2}}"#, None, mode, u64::MAX)
+            else {
+                panic!("duplicate key accepted in {mode}")
+            };
             assert!(error
                 .to_string()
                 .contains("duplicate object member key 'same'"));

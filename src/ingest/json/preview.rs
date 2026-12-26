@@ -1,4 +1,13 @@
-use super::*;
+use super::{
+    detect_keyed_object, flatten_keyed_entry, flatten_object_record, flatten_row,
+    project_object_entries, resolve_pointer, resolve_selected_shape, CellValue, File, FlatRow,
+    HashSet, InMemoryTable, IndexProgress, InputFormat, InputSource, JsonPointer, JsonSchema,
+    ObjectMode, OpenOptions, OpenedSource, OpenedTable, RawObjectEntry, RelationMetadata, Row,
+    RowCount, RowIndex, RowVisitor, ScanProgress, ScanRequest, SchemaDelta, SchemaScan,
+    SchemaState, SelectedTableShape, SelectedValueShape, SourceGeneration, TableDefinition,
+    TableStore, Value, OBJECT_DETECTION_MAX_BYTES, OBJECT_DETECTION_MAX_ENTRIES,
+};
+use crate::table::ScanDirection;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 
@@ -42,7 +51,7 @@ fn expect(reader: &mut Reader, expected: u8) -> anyhow::Result<()> {
     anyhow::ensure!(
         peek(reader)? == Some(expected),
         "expected '{}' in JSON input",
-        expected as char
+        char::from(expected)
     );
     reader.consume(1);
     Ok(())
@@ -55,9 +64,9 @@ fn value<T: serde::de::DeserializeOwned>(reader: &mut Reader) -> anyhow::Result<
 }
 
 fn locate(reader: &mut Reader, segments: &[String]) -> anyhow::Result<()> {
-    if segments.is_empty() {
+    let Some((segment, rest)) = segments.split_first() else {
         return Ok(());
-    }
+    };
     match peek(reader)? {
         Some(b'{') => {
             expect(reader, b'{')?;
@@ -73,14 +82,14 @@ fn locate(reader: &mut Reader, segments: &[String]) -> anyhow::Result<()> {
                 first = false;
                 let key: String = value(reader)?;
                 expect(reader, b':')?;
-                if key == segments[0] {
-                    return locate(reader, &segments[1..]);
+                if key == *segment {
+                    return locate(reader, rest);
                 }
                 let _: serde::de::IgnoredAny = value(reader)?;
             }
         }
         Some(b'[') => {
-            let target: usize = segments[0]
+            let target: usize = segment
                 .parse()
                 .map_err(|_| anyhow::anyhow!("JSON Pointer array segment is not an index"))?;
             expect(reader, b'[')?;
@@ -93,11 +102,11 @@ fn locate(reader: &mut Reader, segments: &[String]) -> anyhow::Result<()> {
                     expect(reader, b',')?;
                 }
                 if index == target {
-                    return locate(reader, &segments[1..]);
+                    return locate(reader, rest);
                 }
                 let _: serde::de::IgnoredAny = value(reader)?;
             }
-            unreachable!()
+            anyhow::bail!("JSON starting path was not found")
         }
         _ => anyhow::bail!("JSON starting path was not found"),
     }
@@ -179,11 +188,11 @@ impl SequentialJson {
 }
 
 pub(super) fn open(
-    source: InputSource,
+    source: &InputSource,
     format: InputFormat,
     options: &OpenOptions,
 ) -> anyhow::Result<OpenedSource> {
-    let reader: Reader = match &source {
+    let reader: Reader = match source {
         InputSource::Path(path) => Box::new(BufReader::new(File::open(path)?)),
         InputSource::Stdin => Box::new(BufReader::new(std::io::stdin())),
         _ => anyhow::bail!("preview requires a local file or stdin"),
@@ -192,7 +201,7 @@ pub(super) fn open(
 }
 
 fn open_reader(
-    source: InputSource,
+    source: &InputSource,
     format: InputFormat,
     options: &OpenOptions,
     mut reader: Reader,
@@ -232,7 +241,7 @@ fn open_reader(
     let mut store = SequentialJson {
         reader,
         shape,
-        live_input: matches!(&source, InputSource::Stdin),
+        live_input: matches!(source, InputSource::Stdin),
         first: true,
         pending: VecDeque::new(),
         seen: HashSet::new(),
@@ -242,12 +251,46 @@ fn open_reader(
         pointer: options.json_path.clone(),
         eof: false,
     };
+    let (object_mode, warnings) = prepare_shape(&mut store, options)?;
+    let scan_target = if options.schema_scan == SchemaScan::Full
+        && options.limit.is_none()
+        && options.source_filters.is_empty()
+    {
+        usize::MAX
+    } else {
+        0
+    };
+    store.ensure_indexed_through(RowIndex(scan_target))?;
+    store.schema.assign_initial_labels();
+    let definition = TableDefinition {
+        generation,
+        columns: store.schema.columns.clone(),
+        schema_state: if store.eof && store.pending.is_empty() {
+            SchemaState::Complete
+        } else {
+            SchemaState::Provisional
+        },
+        relation: RelationMetadata::implicit(source.display_name(), true),
+    };
+    Ok(OpenedSource::implicit(OpenedTable {
+        generation,
+        definition,
+        store: Box::new(store),
+        object_mode,
+        warnings,
+    }))
+}
+
+fn prepare_shape(
+    store: &mut SequentialJson,
+    options: &OpenOptions,
+) -> anyhow::Result<(Option<super::ObjectModeResolution>, Vec<String>)> {
     let mut object_mode = None;
     let mut warnings = Vec::new();
     if matches!(store.shape, Shape::Entries) {
         let mut sample = Vec::new();
         if options.object_mode == ObjectMode::Auto {
-            let mut bytes = 0;
+            let mut bytes = 0_u64;
             let max_entries = if options.preview && options.schema_scan != SchemaScan::Full {
                 3
             } else {
@@ -257,7 +300,9 @@ fn open_reader(
                 let Some(entry) = store.next_entry()? else {
                     break;
                 };
-                bytes += entry.encoded_len();
+                bytes = bytes
+                    .checked_add(entry.encoded_len())
+                    .ok_or_else(|| anyhow::anyhow!("JSON sample size overflow"))?;
                 sample.push(entry);
             }
         }
@@ -288,38 +333,14 @@ fn open_reader(
         )?;
         warnings.extend(resolution.warning);
     }
-    let scan_target = if options.schema_scan == SchemaScan::Full
-        && options.limit.is_none()
-        && options.source_filters.is_empty()
-    {
-        usize::MAX
-    } else {
-        0
-    };
-    store.ensure_indexed_through(RowIndex(scan_target))?;
-    store.schema.assign_initial_labels();
-    let definition = TableDefinition {
-        generation,
-        columns: store.schema.columns.clone(),
-        schema_state: if store.eof && store.pending.is_empty() {
-            SchemaState::Complete
-        } else {
-            SchemaState::Provisional
-        },
-        relation: RelationMetadata::implicit(source.display_name(), true),
-    };
-    Ok(OpenedSource::implicit(OpenedTable {
-        generation,
-        definition,
-        store: Box::new(store),
-        object_mode,
-        warnings,
-    }))
+    Ok((object_mode, warnings))
 }
 
 impl TableStore for SequentialJson {
     fn present_columns(&self, row: crate::table::RowId) -> Option<Vec<usize>> {
-        self.present.get(row.ordinal as usize).cloned()
+        self.present
+            .get(usize::try_from(row.ordinal).ok()?)
+            .cloned()
     }
 
     fn generation(&self) -> SourceGeneration {
@@ -350,29 +371,35 @@ impl TableStore for SequentialJson {
     }
     fn ensure_indexed_through(&mut self, index: RowIndex) -> anyhow::Result<IndexProgress> {
         let mut delta = SchemaDelta::default();
-        let mut bytes_scanned = 0;
+        let mut bytes_scanned = 0_u64;
         while self.rows.len() <= index.0 {
             let Some(flat) = self.next_flat()? else {
                 break;
             };
-            let observed = self.schema.observe(&flat);
+            let observed = self.schema.observe(&flat)?;
             delta.added_columns.extend(observed.added_columns);
             delta.widened_types.extend(observed.widened_types);
-            bytes_scanned += flat.source_bytes;
+            bytes_scanned = bytes_scanned
+                .checked_add(flat.source_bytes)
+                .ok_or_else(|| anyhow::anyhow!("JSON byte count overflow"))?;
             let mut cells = vec![CellValue::Null; self.schema.columns.len()];
-            self.present.push(
-                flat.cells
-                    .iter()
-                    .map(|(path, _, _)| self.schema.indices[path])
-                    .collect(),
-            );
+            let mut present = Vec::with_capacity(flat.cells.len());
             for (path, cell, _) in flat.cells {
-                cells[self.schema.indices[&path]] = cell;
+                let &index = self
+                    .schema
+                    .indices
+                    .get(&path)
+                    .ok_or_else(|| anyhow::anyhow!("unknown JSON column"))?;
+                *cells
+                    .get_mut(index)
+                    .ok_or_else(|| anyhow::anyhow!("invalid JSON column index"))? = cell;
+                present.push(index);
             }
+            self.present.push(present);
             self.rows.push(Row::new(
                 crate::table::RowId {
                     generation: self.generation(),
-                    ordinal: self.rows.len() as u64,
+                    ordinal: crate::table::size_u64(self.rows.len()),
                 },
                 cells,
             ));
@@ -391,7 +418,7 @@ impl TableStore for SequentialJson {
     ) -> anyhow::Result<ScanProgress> {
         let mut next = Some(request.start);
         let mut visited = 0;
-        while visited < request.max_rows {
+        for count in 1..=request.max_rows {
             let Some(index) = next else {
                 break;
             };
@@ -399,7 +426,7 @@ impl TableStore for SequentialJson {
                 next = None;
                 break;
             };
-            visited += 1;
+            visited = count;
             next = match request.direction {
                 ScanDirection::Forward => index.0.checked_add(1).map(RowIndex),
                 ScanDirection::Reverse => index.0.checked_sub(1).map(RowIndex),
@@ -423,6 +450,7 @@ impl TableStore for SequentialJson {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
     #[test]
     fn preview_reads_are_bounded_for_json_and_ndjson() {
         for format in [InputFormat::Json, InputFormat::Ndjson] {
@@ -436,7 +464,7 @@ mod tests {
                     .chain(std::io::repeat(b'x').take(200 * 1024 * 1024));
                 let (input, count) = crate::ingest::CountingReader::new(input);
                 let mut table = open_reader(
-                    InputSource::Stdin,
+                    &InputSource::Stdin,
                     format,
                     &OpenOptions {
                         preview: true,

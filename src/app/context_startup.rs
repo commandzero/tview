@@ -41,7 +41,7 @@ fn resolve_context(
     terminal: &mut ui::terminal::TerminalSession,
     theme: &theme::ResolvedTheme,
 ) -> anyhow::Result<bool> {
-    let receiver = spawn_context_resolver(source);
+    let receiver = spawn_context_resolver(source)?;
     let status = format!("Loading {} (q/Esc to cancel)", source.display_name());
     draw_context_status(terminal, theme, &status)?;
     loop {
@@ -90,10 +90,10 @@ fn draw_context_status(
 
 fn spawn_context_resolver(
     source: &ingest::source::InputSource,
-) -> std::sync::mpsc::Receiver<anyhow::Result<()>> {
+) -> anyhow::Result<std::sync::mpsc::Receiver<anyhow::Result<()>>> {
     let target = source
         .elastic_context()
-        .expect("context startup requires a context target")
+        .ok_or_else(|| anyhow::anyhow!("context startup requires a context target"))?
         .clone();
     let (sender, receiver) = std::sync::mpsc::channel();
     // Resolution may block on a command or credential store. The target clone
@@ -102,7 +102,7 @@ fn spawn_context_resolver(
         let result = ingest::elastic_context::resolve_connection(&target).map(|_| ());
         let _ = sender.send(result);
     });
-    receiver
+    Ok(receiver)
 }
 
 fn cancels_context_open(event: KeyEvent) -> bool {

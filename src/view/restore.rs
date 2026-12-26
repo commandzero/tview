@@ -3,15 +3,17 @@ use super::{ActiveSortKey, ColumnDisplayMetadata, TableView};
 use crate::table::TableDefinition;
 
 impl TableView {
+    /// # Errors
+    /// Returns an error if rebinding settings or rebuilding the view fails.
     pub fn restore_view_settings_from(&mut self, previous: &TableView) -> anyhow::Result<()> {
         let remap = self.column_remap(previous);
         let previous_cursor_source = previous.source_column_for_visible(previous.cursor.column);
 
-        self.restore_layout(previous, &remap);
-        self.restore_column_metadata(previous, &remap);
+        self.restore_layout(previous, &remap)?;
+        self.restore_column_metadata(previous, &remap)?;
         self.restore_operations(previous, &remap);
         #[cfg(feature = "saved-views")]
-        self.restore_saved_binding(previous, &remap);
+        self.restore_saved_binding(previous, &remap)?;
         if !self.apply_query_configuration() {
             anyhow::bail!(
                 "cannot reconstruct local view: {}",
@@ -45,14 +47,14 @@ impl TableView {
             .collect()
     }
 
-    fn restore_layout(&mut self, previous: &Self, remap: &[Option<usize>]) {
+    fn restore_layout(&mut self, previous: &Self, remap: &[Option<usize>]) -> anyhow::Result<()> {
         let source_column_count = self.source_column_count();
         self.column_width_mode = previous.column_width_mode;
         self.column_gap = previous.column_gap;
         self.column_widths = if previous.column_widths.is_empty() {
             Vec::new()
         } else {
-            remap_values(&previous.column_widths, remap, source_column_count, 1)
+            remap_values(&previous.column_widths, remap, source_column_count, 1)?
         };
         self.sampled_column_widths.clear();
         self.computed_column_widths_cache.clear();
@@ -69,12 +71,27 @@ impl TableView {
         if self.hidden_columns.len() >= source_column_count {
             self.hidden_columns.clear();
         }
+        Ok(())
     }
 
-    fn restore_column_metadata(&mut self, previous: &Self, remap: &[Option<usize>]) {
+    fn restore_column_metadata(
+        &mut self,
+        previous: &Self,
+        remap: &[Option<usize>],
+    ) -> anyhow::Result<()> {
         let source_column_count = self.source_column_count();
-        self.column_alignment_overrides = vec![None; source_column_count];
-        self.column_label_overrides = vec![None; source_column_count];
+        self.column_alignment_overrides = remap_values(
+            &previous.column_alignment_overrides,
+            remap,
+            source_column_count,
+            None,
+        )?;
+        self.column_label_overrides = remap_values(
+            &previous.column_label_overrides,
+            remap,
+            source_column_count,
+            None,
+        )?;
         #[cfg(feature = "saved-views")]
         {
             // Resident views lack a typed definition: keep the new result's raw
@@ -86,42 +103,25 @@ impl TableView {
             .flatten();
         }
         self.view_nulls = previous.view_nulls;
-        self.column_nulls = vec![None; source_column_count];
-        self.column_display = vec![ColumnDisplayMetadata::default(); source_column_count];
-        self.column_color_rules = vec![Vec::new(); source_column_count];
-        for (old_index, new_index) in remap
-            .iter()
-            .enumerate()
-            .filter_map(|(old, new)| new.map(|new| (old, new)))
-        {
-            self.column_alignment_overrides[new_index] = previous
-                .column_alignment_overrides
-                .get(old_index)
-                .copied()
-                .flatten();
-            self.column_label_overrides[new_index] = previous
-                .column_label_overrides
-                .get(old_index)
-                .cloned()
-                .flatten();
-            let header = self
-                .header
-                .as_mut()
-                .and_then(|header| header.get_mut(new_index));
-            if let (Some(label), Some(header)) = (&self.column_label_overrides[new_index], header) {
-                header.clone_from(label);
+        self.column_nulls = remap_values(&previous.column_nulls, remap, source_column_count, None)?;
+        self.column_display = remap_values(
+            &previous.column_display,
+            remap,
+            source_column_count,
+            ColumnDisplayMetadata::default(),
+        )?;
+        self.column_color_rules = remap_values(
+            &previous.column_color_rules,
+            remap,
+            source_column_count,
+            Vec::new(),
+        )?;
+        if let Some(header) = &mut self.header {
+            for (cell, label) in header.iter_mut().zip(&self.column_label_overrides) {
+                if let Some(label) = label {
+                    cell.clone_from(label);
+                }
             }
-            self.column_nulls[new_index] = previous.column_nulls.get(old_index).copied().flatten();
-            self.column_display[new_index] = previous
-                .column_display
-                .get(old_index)
-                .copied()
-                .unwrap_or_default();
-            self.column_color_rules[new_index] = previous
-                .column_color_rules
-                .get(old_index)
-                .cloned()
-                .unwrap_or_default();
         }
         self.compiled_column_colors = vec![None; source_column_count];
         self.invalidate_color_source_facts();
@@ -130,6 +130,7 @@ impl TableView {
             .iter()
             .filter_map(|index| remap.get(*index).copied().flatten())
             .collect();
+        Ok(())
     }
 
     fn restore_operations(&mut self, previous: &Self, remap: &[Option<usize>]) {
@@ -162,18 +163,24 @@ impl TableView {
     }
 
     #[cfg(feature = "saved-views")]
-    fn restore_saved_binding(&mut self, previous: &Self, remap: &[Option<usize>]) {
-        self.saved_binding = previous.saved_binding.clone();
+    fn restore_saved_binding(
+        &mut self,
+        previous: &Self,
+        remap: &[Option<usize>],
+    ) -> anyhow::Result<()> {
+        self.saved_binding.clone_from(&previous.saved_binding);
         if let Some(binding) = self.saved_binding.as_mut() {
             binding.remap_columns(remap);
         }
-        self.saved_binding_warnings = previous.saved_binding_warnings.clone();
+        self.saved_binding_warnings
+            .clone_from(&previous.saved_binding_warnings);
         self.saved_column_widths = remap_values(
             &previous.saved_column_widths,
             remap,
             self.source_column_count(),
             None,
-        );
+        )?;
+        Ok(())
     }
 }
 
@@ -207,12 +214,15 @@ fn remap_values<T: Clone>(
     remap: &[Option<usize>],
     count: usize,
     default: T,
-) -> Vec<T> {
+) -> anyhow::Result<Vec<T>> {
     let mut values = vec![default; count];
     for (value, new_index) in previous.iter().zip(remap) {
         if let Some(new_index) = new_index {
-            values[*new_index] = value.clone();
+            values
+                .get_mut(*new_index)
+                .ok_or_else(|| anyhow::anyhow!("restored column exceeds the active schema"))?
+                .clone_from(value);
         }
     }
-    values
+    Ok(values)
 }

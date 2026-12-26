@@ -131,7 +131,7 @@ fn goto_bottom_batch_loads_large_incremental_delimited_source() {
     let path = dir.path().join("large.csv");
     let mut data = String::from("value\n");
     for value in 0..10_000 {
-        data.push_str(&format!("{value}\n"));
+        crate::append_format(&mut data, format_args!("{value}\n"));
     }
     std::fs::write(&path, data).expect("write");
     let opened = crate::ingest::DelimitedAdapter
@@ -173,7 +173,7 @@ fn pending_canonical_saved_column_applies_when_schema_delta_arrives() {
         .expect("table");
     let mut view = TableView::from_opened_table(opened, Viewport::new(1, 2)).expect("view");
     let saved = crate::saved_views::parse_saved_view_yaml(
-        r#"
+        r"
 name: late
 filenames: [late.json]
 source: {}
@@ -182,7 +182,7 @@ view:
     /late:
       label: Later
       nulls: first
-"#,
+",
     )
     .expect("saved");
     view.install_saved_binding(saved.view.view, true);

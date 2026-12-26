@@ -17,7 +17,7 @@ impl TableView {
             .iter()
             .position(|column| column.id == id)?;
         definition.canonical_column_key(index).or_else(|| {
-            match &definition.columns[index].source_identity {
+            match &definition.columns.get(index)?.source_identity {
                 crate::table::ColumnSourceIdentity::Delimited {
                     name: Some(name), ..
                 } => (definition
@@ -36,7 +36,7 @@ impl TableView {
                     name: None,
                 }
                 | crate::table::ColumnSourceIdentity::Positional(ordinal) => {
-                    Some(format!("column_{}", ordinal + 1))
+                    Some(format!("column_{}", crate::table::one_based(*ordinal)))
                 }
                 _ => None,
             }
@@ -126,6 +126,6 @@ impl TableView {
             .as_ref()
             .and_then(|header| header.get(source_column))
             .cloned()
-            .unwrap_or_else(|| format!("column_{}", source_column + 1))
+            .unwrap_or_else(|| format!("column_{}", crate::table::one_based(source_column)))
     }
 }

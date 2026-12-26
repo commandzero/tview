@@ -3,8 +3,8 @@ mod preview;
 use crate::table::{
     CellValue, ColumnDefinition, ColumnId, ColumnSourceIdentity, InMemoryTable, IndexProgress,
     LazyFileTable, LogicalType, OffsetTableStore, RelationMetadata, Row, RowCount, RowIndex,
-    RowVisitor, ScanDirection, ScanProgress, ScanRequest, SchemaDelta, SchemaState,
-    SourceGeneration, TableDefinition, TableStore, TypeOrigin,
+    RowVisitor, ScanProgress, ScanRequest, SchemaDelta, SchemaState, SourceGeneration,
+    TableDefinition, TableStore, TypeOrigin,
 };
 
 use super::adapter::{OpenedSource, OpenedTable, ProbeResult, SourceAdapter};
@@ -36,7 +36,7 @@ impl SourceAdapter for DelimitedAdapter {
     fn open(&self, source: InputSource, options: &OpenOptions) -> anyhow::Result<OpenedSource> {
         options.validate()?;
         if options.preview {
-            return preview::open(source, options);
+            return preview::open(&source, options);
         }
         if let InputSource::StreamingStdin(input) = &source {
             return open_streaming_delimited(input.clone(), source.display_name(), options);
@@ -156,17 +156,26 @@ impl StreamingDelimitedTable {
             snapshot.bytes.len()
         } else {
             parse_start
-                + complete_delimited_prefix(
-                    &snapshot.bytes[parse_start..],
+                .checked_add(complete_delimited_prefix(
+                    snapshot
+                        .bytes
+                        .get(parse_start..)
+                        .ok_or_else(|| anyhow::anyhow!("stream shrank during parsing"))?,
                     self.options.quote_char,
                     self.options.quoting != Some(Quoting::None),
                     false,
-                )
+                ))
+                .ok_or_else(|| anyhow::anyhow!("record offset overflow"))?
         };
         let parsed = if parse_len == parse_start {
             Vec::new()
         } else {
-            match self.parse_chunk(&snapshot.bytes[parse_start..parse_len]) {
+            match self.parse_chunk(
+                snapshot
+                    .bytes
+                    .get(parse_start..parse_len)
+                    .ok_or_else(|| anyhow::anyhow!("invalid record offsets"))?,
+            ) {
                 Ok(rows) => rows,
                 Err(_) if !snapshot.complete => {
                     self.last_bytes = snapshot.bytes.len();
@@ -209,7 +218,7 @@ impl StreamingDelimitedTable {
                     .resize(self.columns.len(), CellValue::Text(String::new()));
             }
         }
-        let skip = usize::from(parse_start == 0) * header_rows;
+        let skip = if parse_start == 0 { header_rows } else { 0 };
         for mut cells in parsed.into_iter().skip(skip) {
             cells.resize(self.columns.len(), String::new());
             self.rows
@@ -220,7 +229,12 @@ impl StreamingDelimitedTable {
         let became_complete = snapshot.complete && !self.complete;
         self.complete = snapshot.complete;
         Ok(SchemaDelta {
-            added_columns: self.columns[previous_columns..].to_vec(),
+            added_columns: self
+                .columns
+                .iter()
+                .skip(previous_columns)
+                .cloned()
+                .collect(),
             widened_types: Vec::new(),
             completed: became_complete,
         })
@@ -266,22 +280,18 @@ fn streaming_encoding_is_incremental(options: &crate::ingest::ParseOptions, byte
 fn complete_delimited_prefix(bytes: &[u8], quote: u8, quoting: bool, complete: bool) -> usize {
     let mut in_quotes = false;
     let mut last_record_end = 0;
-    let mut index = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
+    let mut input = bytes.iter().copied().peekable();
+    while let Some(byte) = input.next() {
         if quoting && byte == quote {
-            if in_quotes && bytes.get(index + 1) == Some(&quote) {
-                index += 2;
+            if in_quotes && input.next_if_eq(&quote).is_some() {
                 continue;
             }
             in_quotes = !in_quotes;
         } else if !in_quotes
-            && (byte == b'\n'
-                || (byte == b'\r' && bytes.get(index + 1).is_some_and(|next| *next != b'\n')))
+            && (byte == b'\n' || (byte == b'\r' && input.peek().is_some_and(|next| *next != b'\n')))
         {
-            last_record_end = index + 1;
+            last_record_end = bytes.len().abs_diff(input.len());
         }
-        index += 1;
     }
     if complete {
         bytes.len()
@@ -318,7 +328,7 @@ impl TableStore for StreamingDelimitedTable {
         Ok(IndexProgress {
             row_count: self.row_count(),
             schema_delta: delta,
-            bytes_scanned: self.last_bytes as u64,
+            bytes_scanned: crate::table::size_u64(self.last_bytes),
         })
     }
 
@@ -330,11 +340,11 @@ impl TableStore for StreamingDelimitedTable {
         self.refresh(false)?;
         let mut current = request.start.0;
         let mut visited = 0;
-        while visited < request.max_rows {
+        for count in 1..=request.max_rows {
             let Some(row) = self.rows.get(current) else {
                 break;
             };
-            visited += 1;
+            visited = count;
             if visitor.visit(RowIndex(current), row).is_break() {
                 return Ok(ScanProgress {
                     visited,
@@ -342,17 +352,14 @@ impl TableStore for StreamingDelimitedTable {
                     reached_end: false,
                 });
             }
-            match request.direction {
-                ScanDirection::Forward => current += 1,
-                ScanDirection::Reverse if current > 0 => current -= 1,
-                ScanDirection::Reverse => {
-                    return Ok(ScanProgress {
-                        visited,
-                        next: None,
-                        reached_end: true,
-                    });
-                }
-            }
+            let Some(next) = request.direction.advance(current)? else {
+                return Ok(ScanProgress {
+                    visited,
+                    next: None,
+                    reached_end: true,
+                });
+            };
+            current = next;
         }
         let reached_end = current >= self.rows.len();
         Ok(ScanProgress {
@@ -390,7 +397,7 @@ fn delimited_definition(
             .first()
             .is_some_and(|row| !row.iter().any(|cell| cell.parse::<f64>().is_ok()));
     let (header, data_rows) = if has_header {
-        (rows.first(), &rows[1..])
+        (rows.first(), rows.split_at(1).1)
     } else {
         (None, rows)
     };
@@ -425,20 +432,25 @@ fn delimited_column(
     ordinal: usize,
     name: Option<String>,
 ) -> ColumnDefinition {
-    let display_name = name
-        .as_deref()
-        .filter(|name| !name.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("Column {}", ordinal + 1));
+    let display_name = name.as_deref().filter(|name| !name.is_empty()).map_or_else(
+        || format!("Column {}", crate::table::one_based(ordinal)),
+        ToOwned::to_owned,
+    );
+    // The public in-memory constructor is infallible and ColumnId has a
+    // fixed 32-bit ordinal. Keep the legacy low bits for oversized schemas
+    // until callers can handle a fallible constructor or a wider ColumnId.
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "The existing infallible delimited API stores the low 32 bits of the positional identity."
+    )]
+    let id_ordinal = ordinal as u32;
     ColumnDefinition {
         id: ColumnId {
             generation,
-            ordinal: ordinal as u32,
+            ordinal: id_ordinal,
         },
-        source_identity: ColumnSourceIdentity::Delimited {
-            ordinal,
-            name: name.clone(),
-        },
+        source_identity: ColumnSourceIdentity::Delimited { ordinal, name },
         display_name,
         source_declared_type: None,
         source_type: LogicalType::Text,

@@ -20,12 +20,17 @@ pub(crate) struct RawObjectEntry {
 
 impl RawObjectEntry {
     pub fn encoded_len(&self) -> u64 {
+        #[expect(
+            clippy::arithmetic_side_effects,
+            reason = "A String has at most isize::MAX bytes, leaving room for both quotes in u64."
+        )]
         let key_len = serde_json::to_vec(&self.key)
-            .map(|key| key.len() as u64)
-            .unwrap_or(self.key.len() as u64 + 2);
+            .map_or(crate::table::size_u64(self.key.len()) + 2, |key| {
+                crate::table::size_u64(key.len())
+            });
         key_len
             .saturating_add(1)
-            .saturating_add(self.value.get().len() as u64)
+            .saturating_add(crate::table::size_u64(self.value.get().len()))
     }
 }
 
@@ -51,13 +56,10 @@ impl<'de> DeserializeSeed<'de> for SelectSeed<'_> {
     where
         D: serde::Deserializer<'de>,
     {
-        if self.segments.is_empty() {
-            deserializer.deserialize_any(TableVisitor)
+        if let Some((segment, remaining)) = self.segments.split_first() {
+            deserializer.deserialize_any(PathVisitor { segment, remaining })
         } else {
-            deserializer.deserialize_any(PathVisitor {
-                segment: &self.segments[0],
-                remaining: &self.segments[1..],
-            })
+            deserializer.deserialize_any(TableVisitor)
         }
     }
 }
@@ -99,21 +101,18 @@ impl<'de> Visitor<'de> for PathVisitor<'_> {
             .segment
             .parse::<usize>()
             .map_err(|_| A::Error::custom("JSON Pointer array segment is not an index"))?;
-        for index in 0..=target {
-            if index == target {
-                let selected = sequence
-                    .next_element_seed(SelectSeed {
-                        segments: self.remaining,
-                    })?
-                    .ok_or_else(|| A::Error::custom("JSON starting path was not found"))?;
-                while sequence.next_element::<IgnoredAny>()?.is_some() {}
-                return Ok(selected);
-            }
+        for _ in 0..target {
             if sequence.next_element::<IgnoredAny>()?.is_none() {
                 return Err(A::Error::custom("JSON starting path was not found"));
             }
         }
-        unreachable!()
+        let selected = sequence
+            .next_element_seed(SelectSeed {
+                segments: self.remaining,
+            })?
+            .ok_or_else(|| A::Error::custom("JSON starting path was not found"))?;
+        while sequence.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(selected)
     }
 }
 
@@ -211,7 +210,7 @@ pub(crate) fn select_partial_json_rows(
     })
     .deserialize(&mut deserializer)
     {
-        Ok(_) => Ok(partial_rows.into_inner()),
+        Ok(()) => Ok(partial_rows.into_inner()),
         Err(error) if error.is_eof() => Ok(partial_rows.into_inner()),
         Err(error) => Err(error.into()),
     }
@@ -229,14 +228,14 @@ impl<'de> DeserializeSeed<'de> for PartialSelectSeed<'_> {
     where
         D: serde::Deserializer<'de>,
     {
-        if self.segments.is_empty() {
-            deserializer.deserialize_any(PartialTableVisitor {
+        if let Some((segment, remaining)) = self.segments.split_first() {
+            deserializer.deserialize_any(PartialPathVisitor {
+                segment,
+                remaining,
                 partial_rows: self.partial_rows,
             })
         } else {
-            deserializer.deserialize_any(PartialPathVisitor {
-                segment: &self.segments[0],
-                remaining: &self.segments[1..],
+            deserializer.deserialize_any(PartialTableVisitor {
                 partial_rows: self.partial_rows,
             })
         }
@@ -287,22 +286,19 @@ impl<'de> Visitor<'de> for PartialPathVisitor<'_> {
             .segment
             .parse::<usize>()
             .map_err(|_| A::Error::custom("JSON Pointer array segment is not an index"))?;
-        for index in 0..=target {
-            if index == target {
-                sequence
-                    .next_element_seed(PartialSelectSeed {
-                        segments: self.remaining,
-                        partial_rows: self.partial_rows,
-                    })?
-                    .ok_or_else(|| A::Error::custom("JSON starting path was not found"))?;
-                while sequence.next_element::<IgnoredAny>()?.is_some() {}
-                return Ok(());
-            }
+        for _ in 0..target {
             if sequence.next_element::<IgnoredAny>()?.is_none() {
                 return Err(A::Error::custom("JSON starting path was not found"));
             }
         }
-        unreachable!()
+        sequence
+            .next_element_seed(PartialSelectSeed {
+                segments: self.remaining,
+                partial_rows: self.partial_rows,
+            })?
+            .ok_or_else(|| A::Error::custom("JSON starting path was not found"))?;
+        while sequence.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(())
     }
 }
 
@@ -467,7 +463,7 @@ mod tests {
 
     #[test]
     fn classifies_selected_scalars_without_assigning_table_shape() {
-        for input in [br#"true"#.as_slice(), br#"1"#, br#"null"#, br#""text""#] {
+        for input in [br"true".as_slice(), br"1", br"null", br#""text""#] {
             assert!(matches!(
                 select_json_table(input, None).expect("scalar"),
                 SelectedJsonValue::Scalar

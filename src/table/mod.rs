@@ -33,6 +33,10 @@ pub enum SourceQueryTask {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "These public source capability fields vary independently, including on conflicting mappings."
+)]
 pub struct SourceFieldMetadata {
     pub name: String,
     pub source_types: Vec<String>,
@@ -59,8 +63,14 @@ pub trait TableStore: Send {
     fn is_live_input(&self) -> bool {
         false
     }
+    /// # Errors
+    /// Returns an error if reading or indexing the requested row fails.
     fn row(&mut self, index: RowIndex) -> anyhow::Result<Option<Row>>;
+    /// # Errors
+    /// Returns an error if scanning or decoding the source fails.
     fn ensure_indexed_through(&mut self, index: RowIndex) -> anyhow::Result<IndexProgress>;
+    /// # Errors
+    /// Returns an error if indexing or reading the requested rows fails.
     fn index_and_scan_rows(
         &mut self,
         through: RowIndex,
@@ -71,11 +81,15 @@ pub trait TableStore: Send {
         let scan = self.scan_rows(request, visitor)?;
         Ok(IndexScanProgress { index, scan })
     }
+    /// # Errors
+    /// Returns an error if reading the requested rows fails.
     fn scan_rows(
         &mut self,
         request: ScanRequest,
         visitor: &mut dyn RowVisitor,
     ) -> anyhow::Result<ScanProgress>;
+    /// # Errors
+    /// Returns an error if the complete result cannot be read or constructed.
     fn materialize(&mut self) -> anyhow::Result<InMemoryTable>;
     fn source_capabilities(&self) -> SourceOperationCapabilities {
         SourceOperationCapabilities::default()
@@ -86,6 +100,8 @@ pub trait TableStore: Send {
     fn has_source_filters(&self) -> bool {
         false
     }
+    /// # Errors
+    /// Returns an error if the requested operation is unsupported, invalid, or fails during execution.
     fn execute_source_query(
         &mut self,
         _query: &SourceQuery,
@@ -94,6 +110,8 @@ pub trait TableStore: Send {
             reason: "this source does not execute source-native queries".to_owned(),
         })
     }
+    /// # Errors
+    /// Returns an error if the store cannot prepare the requested query for background execution.
     fn source_query_task(&mut self, _query: SourceQuery) -> anyhow::Result<SourceQueryTask> {
         anyhow::bail!("asynchronous source-query replacement is unavailable for this source")
     }
@@ -115,6 +133,8 @@ pub trait TableStore: Send {
     fn source_field_catalog(&self) -> Arc<[SourceFieldMetadata]> {
         Arc::from([])
     }
+    /// # Errors
+    /// Returns an error if the store fails to look up the row identity.
     fn stable_row_identity(
         &mut self,
         _index: RowIndex,
@@ -141,6 +161,15 @@ pub struct IndexProgress {
 pub enum ScanDirection {
     Forward,
     Reverse,
+}
+
+impl ScanDirection {
+    pub(crate) fn advance(self, current: usize) -> anyhow::Result<Option<usize>> {
+        match self {
+            Self::Forward => next_row_index(current).map(Some),
+            Self::Reverse => Ok(current.checked_sub(1)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +225,8 @@ pub struct ReductionResult<T> {
 /// Fold rows without materializing or cloning the table. This is deliberately
 /// separate from `ViewTransform`: widths, profiles and color metadata must not
 /// change source order or activate a derived result store.
+/// # Errors
+/// Returns an error if scanning the requested rows fails.
 pub fn scan_fold<T, F>(
     store: &mut dyn TableStore,
     scope: ReductionScope,
@@ -265,6 +296,8 @@ pub struct ColumnReductionProfile {
 
 /// Build the reusable per-column facts consumed by width selection, inferred
 /// profiles, automatic gradients and identifier coloring in a single scan.
+/// # Errors
+/// Returns an error if the underlying row scan fails or a width count overflows.
 pub fn reduce_column_profiles(
     store: &mut dyn TableStore,
     scope: ReductionScope,
@@ -273,35 +306,46 @@ pub fn reduce_column_profiles(
     let column_count = store
         .column_count()
         .max(header.map(<[String]>::len).unwrap_or_default());
-    let mut initial = vec![ColumnReductionProfile::default(); column_count];
-    if let Some(header) = header {
-        for (profile, value) in initial.iter_mut().zip(header) {
-            let width = UnicodeWidthStr::width(value.as_str());
-            profile.max_width = profile.max_width.max(width);
-            *profile.width_counts.entry(width).or_default() += 1;
-        }
-    }
-    scan_fold(store, scope, initial, |profiles, _, row| {
+    let initial = vec![ColumnReductionProfile::default(); column_count];
+    let mut reduction = scan_fold(store, scope, initial, |profiles, _, row| {
         if profiles.len() < row.cells.len() {
             profiles.resize_with(row.cells.len(), ColumnReductionProfile::default);
         }
         for (profile, value) in profiles.iter_mut().zip(&row.cells) {
             observe_profile(profile, value);
         }
-    })
+    })?;
+    // Add the header separately because the scan itself can visit usize::MAX rows.
+    if let Some(header) = header {
+        for (profile, value) in reduction.value.iter_mut().zip(header) {
+            let width = UnicodeWidthStr::width(value.as_str());
+            profile.max_width = profile.max_width.max(width);
+            let count = profile.width_counts.entry(width).or_default();
+            *count = count
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("column width count overflow"))?;
+        }
+    }
+    Ok(reduction)
 }
 
 fn observe_profile(profile: &mut ColumnReductionProfile, value: &CellValue) {
     let rendered = value.display();
     let width = UnicodeWidthStr::width(rendered.as_ref());
     profile.max_width = profile.max_width.max(width);
-    *profile.width_counts.entry(width).or_default() += 1;
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "Each of at most usize::MAX scanned rows contributes at most one value per column. Header counts are checked separately."
+    )]
+    {
+        *profile.width_counts.entry(width).or_default() += 1;
+    }
     profile.logical_type = profile.logical_type.widen(value.logical_type());
     if !rendered.is_empty() {
         profile.identifiers.insert(rendered.into_owned());
     }
     let numeric = match value {
-        CellValue::Integer(value) => Some(*value as f64),
+        CellValue::Integer(value) => Some(crate::table::numeric_float(*value)),
         CellValue::Float(value) => Some(*value),
         _ => None,
     }
@@ -365,6 +409,7 @@ pub struct SourceResult {
 }
 
 impl SourceResult {
+    #[must_use]
     pub fn from_store(definition: TableDefinition, store: Box<dyn TableStore>) -> Self {
         let metadata = SourceResultMetadata {
             extent: store.result_extent(),
@@ -410,6 +455,7 @@ pub struct FileSourceQueryStore {
 }
 
 impl FileSourceQueryStore {
+    #[must_use]
     pub fn passthrough(
         base: Box<dyn TableStore>,
         definition: TableDefinition,
@@ -425,6 +471,8 @@ impl FileSourceQueryStore {
         }
     }
 
+    /// # Errors
+    /// Returns an error if validating or executing the initial file query fails.
     pub fn execute_initial(
         base: Box<dyn TableStore>,
         definition: &mut TableDefinition,
@@ -550,7 +598,7 @@ fn execute_streaming_file_query_with_chunk_hook(
 }
 
 fn file_source_filter_matches(filter: &SourceFilter, row: &Row) -> bool {
-    if matches!(filter.scope, SourceFilterScope::WholeRecord) {
+    let SourceFilterScope::Column(column) = filter.scope else {
         let mut record = String::new();
         for (index, value) in row.cells.iter().enumerate() {
             if index > 0 {
@@ -567,11 +615,8 @@ fn file_source_filter_matches(filter: &SourceFilter, row: &Row) -> bool {
                 .as_ref()
                 .is_some_and(|operand| file_value_matches(&record, operator, operand)),
         };
-    }
-    let SourceFilterScope::Column(column) = filter.scope else {
-        unreachable!("whole-record scope handled above");
     };
-    let value = row.cells.get(column.ordinal as usize);
+    let value = row.cells.get(column.index());
     match filter.operator {
         SourceFilterOperator::IsNull => value.is_none() || matches!(value, Some(CellValue::Null)),
         SourceFilterOperator::IsNotNull => {
@@ -597,14 +642,15 @@ fn file_value_matches(
         (CellValue::Boolean(left), SourceOperand::Boolean(right)) => Some(left.cmp(right)),
         (CellValue::Integer(left), SourceOperand::Integer(right)) => Some(left.cmp(right)),
         (CellValue::Integer(left), SourceOperand::Float(right)) => {
-            (*left as f64).partial_cmp(right)
+            crate::table::numeric_float(*left).partial_cmp(right)
         }
         (CellValue::Float(left), SourceOperand::Integer(right)) => {
-            left.partial_cmp(&(*right as f64))
+            left.partial_cmp(&crate::table::numeric_float(*right))
         }
         (CellValue::Float(left), SourceOperand::Float(right)) => left.partial_cmp(right),
-        (CellValue::Text(left), SourceOperand::Text(right))
-        | (CellValue::Json(left), SourceOperand::Text(right)) => Some(left.cmp(right)),
+        (CellValue::Text(left) | CellValue::Json(left), SourceOperand::Text(right)) => {
+            Some(left.cmp(right))
+        }
         (CellValue::Binary(left), SourceOperand::Binary(right)) => Some(left.cmp(right)),
         _ => None,
     };
@@ -661,18 +707,15 @@ impl TableStore for FileSourceQueryStore {
         } else {
             self.shared_base
                 .as_ref()
-                .expect("file source has an owned or shared base")
-                .try_lock()
-                .map(|store| store.row_count())
-                .unwrap_or(RowCount::Unknown)
+                .and_then(|base| base.try_lock().ok())
+                .map_or(RowCount::Unknown, |store| store.row_count())
         }
     }
 
     fn column_count(&self) -> usize {
         self.result
             .as_ref()
-            .map(TableStore::column_count)
-            .unwrap_or(self.definition.columns.len())
+            .map_or(self.definition.columns.len(), TableStore::column_count)
     }
 
     fn row(&mut self, index: RowIndex) -> anyhow::Result<Option<Row>> {
@@ -683,7 +726,7 @@ impl TableStore for FileSourceQueryStore {
         } else {
             self.shared_base
                 .as_ref()
-                .expect("file source has an owned or shared base")
+                .ok_or_else(|| anyhow::anyhow!("file source base unavailable"))?
                 .lock()
                 .map_err(|_| anyhow::anyhow!("file source query lock was poisoned"))?
                 .row(index)
@@ -699,7 +742,7 @@ impl TableStore for FileSourceQueryStore {
         } else {
             self.shared_base
                 .as_ref()
-                .expect("file source has an owned or shared base")
+                .ok_or_else(|| anyhow::anyhow!("file source base unavailable"))?
                 .lock()
                 .map_err(|_| anyhow::anyhow!("file source query lock was poisoned"))?
                 .ensure_indexed_through(index)?
@@ -720,7 +763,7 @@ impl TableStore for FileSourceQueryStore {
         } else {
             self.shared_base
                 .as_ref()
-                .expect("file source has an owned or shared base")
+                .ok_or_else(|| anyhow::anyhow!("file source base unavailable"))?
                 .lock()
                 .map_err(|_| anyhow::anyhow!("file source query lock was poisoned"))?
                 .scan_rows(request, visitor)
@@ -735,7 +778,7 @@ impl TableStore for FileSourceQueryStore {
         } else {
             self.shared_base
                 .as_ref()
-                .expect("file source has an owned or shared base")
+                .ok_or_else(|| anyhow::anyhow!("file source base unavailable"))?
                 .lock()
                 .map_err(|_| anyhow::anyhow!("file source query lock was poisoned"))?
                 .materialize()
@@ -777,11 +820,11 @@ impl TableStore for FileSourceQueryStore {
     ) -> anyhow::Result<SourceQueryExecution> {
         let base = self.promote_base()?;
         let definition = self.definition.clone();
-        let store = Box::new(Self::execute_shared(
+        let store: Box<dyn TableStore> = Box::new(Self::execute_shared(
             base,
             definition.clone(),
             query.clone(),
-        )?) as Box<dyn TableStore>;
+        )?);
         Ok(SourceQueryExecution::BoundedLocal(
             SourceResult::from_store(definition, store),
         ))
@@ -791,8 +834,8 @@ impl TableStore for FileSourceQueryStore {
         let base = self.promote_base()?;
         let definition = self.definition.clone();
         Ok(SourceQueryTask::Blocking(Box::new(move || {
-            let store = Box::new(Self::execute_shared(base, definition.clone(), query)?)
-                as Box<dyn TableStore>;
+            let store: Box<dyn TableStore> =
+                Box::new(Self::execute_shared(base, definition.clone(), query)?);
             Ok(SourceResult::from_store(definition, store))
         })))
     }
@@ -811,6 +854,7 @@ pub struct OffsetTableStore {
 }
 
 impl OffsetTableStore {
+    #[must_use]
     pub fn new(inner: Box<dyn TableStore>, skip: usize) -> Self {
         Self { inner, skip }
     }
@@ -935,6 +979,7 @@ pub struct InMemoryTable {
 }
 
 impl InMemoryTable {
+    #[must_use]
     pub fn new(rows: Vec<Vec<String>>) -> Self {
         Self::from_text_rows(SourceGeneration::new(), rows)
     }
@@ -952,6 +997,8 @@ impl InMemoryTable {
         }
     }
 
+    /// # Errors
+    /// Returns an error if a row belongs to another source generation.
     pub fn from_rows(generation: SourceGeneration, rows: Vec<Row>) -> anyhow::Result<Self> {
         if rows.iter().any(|row| row.id.generation != generation) {
             anyhow::bail!("row belongs to a different source generation");
@@ -964,10 +1011,12 @@ impl InMemoryTable {
         })
     }
 
+    #[must_use]
     pub fn row_ref(&self, index: RowIndex) -> Option<&Row> {
         self.rows.get(index.0)
     }
 
+    #[must_use]
     pub fn rows(&self) -> &[Row] {
         &self.rows
     }
@@ -1005,11 +1054,11 @@ impl TableStore for InMemoryTable {
     ) -> anyhow::Result<ScanProgress> {
         let mut visited = 0;
         let mut current = request.start.0;
-        while visited < request.max_rows {
+        for count in 1..=request.max_rows {
             let Some(row) = self.rows.get(current) else {
                 break;
             };
-            visited += 1;
+            visited = count;
             if visitor.visit(RowIndex(current), row).is_break() {
                 return Ok(ScanProgress {
                     visited,
@@ -1017,17 +1066,14 @@ impl TableStore for InMemoryTable {
                     reached_end: false,
                 });
             }
-            match request.direction {
-                ScanDirection::Forward => current += 1,
-                ScanDirection::Reverse if current > 0 => current -= 1,
-                ScanDirection::Reverse => {
-                    return Ok(ScanProgress {
-                        visited,
-                        next: None,
-                        reached_end: true,
-                    });
-                }
-            }
+            let Some(next) = request.direction.advance(current)? else {
+                return Ok(ScanProgress {
+                    visited,
+                    next: None,
+                    reached_end: true,
+                });
+            };
+            current = next;
         }
         let next = self.rows.get(current).map(|_| RowIndex(current));
         Ok(ScanProgress {
@@ -1069,10 +1115,13 @@ enum SourceChangeMarker {
 }
 
 impl LazyFileTable {
+    #[must_use]
     pub fn supports_options(options: &ParseOptions) -> bool {
         ensure_byte_indexed_encoding(options).is_ok()
     }
 
+    /// # Errors
+    /// Returns an error if the source cannot be read or interpreted with the supplied options.
     pub fn open(path: impl AsRef<Path>, options: ParseOptions) -> anyhow::Result<Self> {
         let path = path.as_ref().to_path_buf();
         let mut options = options;
@@ -1103,26 +1152,28 @@ impl LazyFileTable {
         Ok(())
     }
 
-    fn added_column_delta(&self, previous_column_count: usize) -> SchemaDelta {
-        SchemaDelta {
+    fn added_column_delta(&self, previous_column_count: usize) -> anyhow::Result<SchemaDelta> {
+        Ok(SchemaDelta {
             added_columns: (previous_column_count..self.column_count)
-                .map(|ordinal| ColumnDefinition {
-                    id: ColumnId {
-                        generation: self.generation,
-                        ordinal: ordinal as u32,
-                    },
-                    source_identity: ColumnSourceIdentity::Delimited {
-                        ordinal,
-                        name: None,
-                    },
-                    display_name: format!("Column {}", ordinal + 1),
-                    source_declared_type: None,
-                    source_type: LogicalType::Text,
-                    type_origin: TypeOrigin::Declared,
+                .map(|ordinal| {
+                    Ok(ColumnDefinition {
+                        id: ColumnId {
+                            generation: self.generation,
+                            ordinal: u32::try_from(ordinal)?,
+                        },
+                        source_identity: ColumnSourceIdentity::Delimited {
+                            ordinal,
+                            name: None,
+                        },
+                        display_name: format!("Column {}", crate::table::one_based(ordinal)),
+                        source_declared_type: None,
+                        source_type: LogicalType::Text,
+                        type_origin: TypeOrigin::Declared,
+                    })
                 })
-                .collect(),
+                .collect::<anyhow::Result<_>>()?,
             ..SchemaDelta::default()
-        }
+        })
     }
 
     fn index_through(&mut self, index: RowIndex) -> anyhow::Result<()> {
@@ -1139,16 +1190,28 @@ impl LazyFileTable {
         let mut new_column_count = self.column_count;
         let mut eof = false;
 
-        while self.offsets.len() + new_offsets.len() <= index.0 {
+        while self
+            .offsets
+            .len()
+            .checked_add(new_offsets.len())
+            .ok_or_else(|| anyhow::anyhow!("CSV row count overflow"))?
+            <= index.0
+        {
             if !reader.read_byte_record(&mut record)? {
                 eof = true;
                 break;
             }
             let relative = byte_record_offset(&record)?;
-            new_offsets.push(base_offset + relative);
+            new_offsets.push(
+                base_offset
+                    .checked_add(relative)
+                    .ok_or_else(|| anyhow::anyhow!("CSV offset overflow"))?,
+            );
             new_column_count = new_column_count.max(record.len());
         }
-        let new_scan_offset = base_offset + reader.position().byte();
+        let new_scan_offset = base_offset
+            .checked_add(reader.position().byte())
+            .ok_or_else(|| anyhow::anyhow!("CSV offset overflow"))?;
         self.ensure_source_unchanged()?;
 
         self.offsets.extend(new_offsets);
@@ -1156,6 +1219,69 @@ impl LazyFileTable {
         self.scan_offset = new_scan_offset;
         self.eof = eof;
         Ok(())
+    }
+
+    fn scan_indexed_reverse(
+        &mut self,
+        request: ScanRequest,
+        visitor: &mut dyn RowVisitor,
+    ) -> anyhow::Result<ScanProgress> {
+        self.index_through(request.start)?;
+        self.ensure_source_unchanged()?;
+        let Some(_) = self.offsets.get(request.start.0) else {
+            return Ok(ScanProgress {
+                visited: 0,
+                next: None,
+                reached_end: self.eof,
+            });
+        };
+        let end = next_row_index(request.start.0)?;
+        let row_count = request.max_rows.min(end);
+        let first = end.saturating_sub(row_count);
+        let mut file = File::open(&self.path)?;
+        file.seek(SeekFrom::Start(
+            *self
+                .offsets
+                .get(first)
+                .ok_or_else(|| anyhow::anyhow!("missing CSV row offset"))?,
+        ))?;
+        let mut reader = csv_reader_builder(&self.options).from_reader(file);
+        let mut record = csv::ByteRecord::new();
+        let mut rows = Vec::with_capacity(row_count);
+        for ordinal in first..=request.start.0 {
+            if !reader.read_byte_record(&mut record)? {
+                anyhow::bail!("indexed CSV record could not be read at row {ordinal}");
+            }
+            rows.push(row_from_byte_record(
+                &record,
+                &self.options,
+                self.generation,
+                RowIndex(ordinal),
+                self.column_count,
+            )?);
+        }
+        self.ensure_source_unchanged()?;
+
+        let mut visited = 0;
+        for row in rows.iter().rev() {
+            visited = crate::table::next_row_index(visited)?;
+            if visitor
+                .visit(RowIndex(usize::try_from(row.id.ordinal)?), row)
+                .is_break()
+            {
+                return Ok(ScanProgress {
+                    visited,
+                    next: None,
+                    reached_end: false,
+                });
+            }
+        }
+        let reached_end = first == 0;
+        Ok(ScanProgress {
+            visited,
+            next: first.checked_sub(1).map(RowIndex),
+            reached_end,
+        })
     }
 
     fn scan_unindexed_rows_forward(
@@ -1206,13 +1332,23 @@ impl LazyFileTable {
                     break;
                 }
                 let relative = byte_record_offset(&record)?;
-                new_offsets.push(base_offset + relative);
+                new_offsets.push(
+                    base_offset
+                        .checked_add(relative)
+                        .ok_or_else(|| anyhow::anyhow!("CSV offset overflow"))?,
+                );
                 new_column_count = new_column_count.max(record.len());
                 buffered_records.push(record.clone());
             }
 
             for (offset, record) in buffered_records.iter().enumerate() {
-                let index = RowIndex(self.offsets.len() + batch_start + offset);
+                let index = RowIndex(
+                    self.offsets
+                        .len()
+                        .checked_add(batch_start)
+                        .and_then(|i| i.checked_add(offset))
+                        .ok_or_else(|| anyhow::anyhow!("CSV row index overflow"))?,
+                );
                 let row = row_from_byte_record(
                     record,
                     &self.options,
@@ -1220,7 +1356,7 @@ impl LazyFileTable {
                     index,
                     new_column_count,
                 )?;
-                visited += 1;
+                visited = crate::table::next_row_index(visited)?;
                 if visitor.visit(index, &row).is_break() {
                     visitor_broke = true;
                     break;
@@ -1228,7 +1364,9 @@ impl LazyFileTable {
             }
         }
 
-        let new_scan_offset = base_offset + reader.position().byte();
+        let new_scan_offset = base_offset
+            .checked_add(reader.position().byte())
+            .ok_or_else(|| anyhow::anyhow!("CSV offset overflow"))?;
         self.ensure_source_unchanged()?;
         self.offsets.extend(new_offsets);
         self.column_count = new_column_count;
@@ -1313,7 +1451,7 @@ impl TableStore for LazyFileTable {
         self.index_through(index)?;
         Ok(IndexProgress {
             row_count: self.row_count(),
-            schema_delta: self.added_column_delta(previous_column_count),
+            schema_delta: self.added_column_delta(previous_column_count)?,
             bytes_scanned: self.scan_offset,
         })
     }
@@ -1338,7 +1476,7 @@ impl TableStore for LazyFileTable {
             return Ok(IndexScanProgress {
                 index: IndexProgress {
                     row_count: self.row_count(),
-                    schema_delta: self.added_column_delta(previous_column_count),
+                    schema_delta: self.added_column_delta(previous_column_count)?,
                     bytes_scanned: self.scan_offset,
                 },
                 scan,
@@ -1397,9 +1535,10 @@ impl TableStore for LazyFileTable {
                     RowIndex(current),
                     self.column_count,
                 )?;
-                visited += 1;
-                current += 1;
-                if visitor.visit(RowIndex(current - 1), &row).is_break() {
+                visited = crate::table::next_row_index(visited)?;
+                let index = RowIndex(current);
+                current = next_row_index(current)?;
+                if visitor.visit(index, &row).is_break() {
                     return Ok(ScanProgress {
                         visited,
                         next: None,
@@ -1416,56 +1555,7 @@ impl TableStore for LazyFileTable {
             });
         }
 
-        self.index_through(request.start)?;
-        self.ensure_source_unchanged()?;
-        let Some(_) = self.offsets.get(request.start.0) else {
-            return Ok(ScanProgress {
-                visited: 0,
-                next: None,
-                reached_end: self.eof,
-            });
-        };
-        let row_count = request.max_rows.min(request.start.0.saturating_add(1));
-        let first = request.start.0.saturating_add(1).saturating_sub(row_count);
-        let mut file = File::open(&self.path)?;
-        file.seek(SeekFrom::Start(self.offsets[first]))?;
-        let mut reader = csv_reader_builder(&self.options).from_reader(file);
-        let mut record = csv::ByteRecord::new();
-        let mut rows = Vec::with_capacity(row_count);
-        for ordinal in first..=request.start.0 {
-            if !reader.read_byte_record(&mut record)? {
-                anyhow::bail!("indexed CSV record could not be read at row {ordinal}");
-            }
-            rows.push(row_from_byte_record(
-                &record,
-                &self.options,
-                self.generation,
-                RowIndex(ordinal),
-                self.column_count,
-            )?);
-        }
-        self.ensure_source_unchanged()?;
-
-        let mut visited = 0;
-        for row in rows.iter().rev() {
-            visited += 1;
-            if visitor
-                .visit(RowIndex(row.id.ordinal as usize), row)
-                .is_break()
-            {
-                return Ok(ScanProgress {
-                    visited,
-                    next: None,
-                    reached_end: false,
-                });
-            }
-        }
-        let reached_end = first == 0;
-        Ok(ScanProgress {
-            visited,
-            next: (!reached_end).then_some(RowIndex(first - 1)),
-            reached_end,
-        })
+        self.scan_indexed_reverse(request, visitor)
     }
 
     fn materialize(&mut self) -> anyhow::Result<InMemoryTable> {
@@ -1491,13 +1581,19 @@ fn source_fingerprint(path: &Path) -> anyhow::Result<SourceFingerprint> {
 fn source_sample_hash(path: &Path, len: u64) -> anyhow::Result<u64> {
     let mut file = File::open(path)?;
     let mut hasher = DefaultHasher::new();
-    let mut sample = vec![0_u8; LAZY_FILE_SAMPLE_BYTES as usize];
+    let mut sample = vec![0_u8; usize::try_from(LAZY_FILE_SAMPLE_BYTES)?];
     let first_len = file.read(&mut sample)?;
-    sample[..first_len].hash(&mut hasher);
+    sample
+        .get(..first_len)
+        .ok_or_else(|| std::io::Error::other("invalid sample length"))?
+        .hash(&mut hasher);
     if len > LAZY_FILE_SAMPLE_BYTES {
         file.seek(SeekFrom::Start(len.saturating_sub(LAZY_FILE_SAMPLE_BYTES)))?;
         let last_len = file.read(&mut sample)?;
-        sample[..last_len].hash(&mut hasher);
+        sample
+            .get(..last_len)
+            .ok_or_else(|| std::io::Error::other("invalid sample length"))?
+            .hash(&mut hasher);
     }
     Ok(hasher.finish())
 }
@@ -1505,7 +1601,7 @@ fn source_sample_hash(path: &Path, len: u64) -> anyhow::Result<u64> {
 fn byte_record_offset(record: &csv::ByteRecord) -> anyhow::Result<u64> {
     record
         .position()
-        .map(|position| position.byte())
+        .map(csv::Position::byte)
         .ok_or_else(|| anyhow::anyhow!("CSV parser did not report a logical-record byte offset"))
 }
 
@@ -1581,9 +1677,9 @@ mod tests {
                 Row::new(
                     RowId {
                         generation: self.generation,
-                        ordinal: index.0 as u64,
+                        ordinal: crate::table::size_u64(index.0),
                     },
-                    vec![CellValue::Integer(index.0 as i64)],
+                    vec![CellValue::Integer(i64::try_from(index.0).unwrap())],
                 )
             }))
         }
@@ -1603,7 +1699,7 @@ mod tests {
             visitor: &mut dyn RowVisitor,
         ) -> anyhow::Result<IndexScanProgress> {
             let index = self.calls;
-            self.calls += 1;
+            self.calls = next_row_index(self.calls)?;
             let row = self.row(RowIndex(index))?.expect("chunk row");
             let _ = visitor.visit(RowIndex(index), &row);
             Ok(IndexScanProgress {
@@ -2036,6 +2132,31 @@ mod tests {
     }
 
     #[test]
+    fn reverse_scan_through_first_record_has_no_resume_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reverse.csv");
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        let mut table = LazyFileTable::open(path, ParseOptions::default()).unwrap();
+        let mut seen = Vec::new();
+        let progress = table
+            .scan_rows(
+                ScanRequest {
+                    start: RowIndex(1),
+                    direction: ScanDirection::Reverse,
+                    max_rows: 2,
+                },
+                &mut |index, _: &Row| {
+                    seen.push(index);
+                    ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+        assert_eq!(seen, [RowIndex(1), RowIndex(0)]);
+        assert!(progress.reached_end);
+        assert_eq!(progress.next, None);
+    }
+
+    #[test]
     fn lazy_file_table_reports_columns_added_during_forward_scan() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("ragged.csv");
@@ -2163,7 +2284,10 @@ mod tests {
     fn lazy_forward_scan_bounds_read_ahead_when_visitor_breaks() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("data.csv");
-        let data = (0..300).map(|row| format!("{row}\n")).collect::<String>();
+        let mut data = String::new();
+        for row in 0..300 {
+            crate::append_format(&mut data, format_args!("{row}\n"));
+        }
         std::fs::write(&path, data).expect("write");
         let mut table = LazyFileTable::open(&path, ParseOptions::default()).expect("lazy table");
         let mut visits = 0;

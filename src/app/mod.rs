@@ -33,11 +33,11 @@ use saved_view::{SavedViewRuntime, ViewModal};
 use source_config::SourceConfigModal;
 
 fn warning_footer(messages: &[String]) -> Option<String> {
-    let first = messages.first()?;
-    Some(if messages.len() == 1 {
+    let (first, remaining) = messages.split_first()?;
+    Some(if remaining.is_empty() {
         first.clone()
     } else {
-        format!("{first} (+{} more warnings)", messages.len() - 1)
+        format!("{first} (+{} more warnings)", remaining.len())
     })
 }
 
@@ -131,13 +131,15 @@ impl App {
 
     fn apply(&mut self, action: command::KeyAction) -> anyhow::Result<()> {
         let count = action.count.unwrap_or(1);
-        let steps = count as isize;
+        // An oversized repeat clamps at the edge without reversing direction.
+        let steps = isize::try_from(count).unwrap_or(isize::MAX);
+        let backwards = steps.saturating_neg();
         match action.command {
             Command::Quit | Command::Redraw => {}
             Command::Reload => self.reload()?,
-            Command::MoveUp => self.view.move_by(-steps, 0),
+            Command::MoveUp => self.view.move_by(backwards, 0),
             Command::MoveDown => self.view.move_by(steps, 0),
-            Command::MoveLeft => self.view.move_by(0, -steps),
+            Command::MoveLeft => self.view.move_by(0, backwards),
             Command::MoveRight => self.view.move_by(0, steps),
             Command::Help => self.popup = Some(ui::Popup::Help),
             Command::PageUp => self.view.page_by(-1, 0, count),
@@ -164,11 +166,11 @@ impl App {
             Command::NextSearchResult => self.search(SearchDirection::Forward),
             Command::PreviousSearchResult => self.search(SearchDirection::Reverse),
             Command::ToggleHeader => self.view.toggle_header(),
-            Command::GapDown => self.view.adjust_column_gap(-steps),
+            Command::GapDown => self.view.adjust_column_gap(backwards),
             Command::GapUp => self.view.adjust_column_gap(steps),
-            Command::AllColumnsNarrower => self.view.adjust_all_column_widths(-steps),
+            Command::AllColumnsNarrower => self.view.adjust_all_column_widths(backwards),
             Command::AllColumnsWider => self.view.adjust_all_column_widths(steps),
-            Command::CurrentColumnNarrower => self.view.adjust_current_column_width(-steps),
+            Command::CurrentColumnNarrower => self.view.adjust_current_column_width(backwards),
             Command::CurrentColumnWider => self.view.adjust_current_column_width(steps),
             Command::SortNaturalAsc => self.view.sort_current_column(Natural, Ascending),
             Command::SortNaturalDesc => self.view.sort_current_column(Natural, Descending),
@@ -277,8 +279,7 @@ impl App {
 
     fn handle_search_key(&mut self, event: KeyEvent) {
         match event.code {
-            KeyCode::Esc | KeyCode::Enter => self.popup = None,
-            KeyCode::Char('\n' | '\r') => self.popup = None,
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('\n' | '\r') => self.popup = None,
             KeyCode::Backspace => {
                 self.search_query.pop();
                 self.search_current_or_next();
@@ -338,16 +339,15 @@ impl App {
                 }
             })
             .unwrap_or_default();
-        let mut extent = self
-            .view
-            .source_result_extent()
-            .map(|extent| match extent {
+        let mut extent = self.view.source_result_extent().map_or_else(
+            || "in progress".to_owned(),
+            |extent| match extent {
                 crate::table::ResultExtent::Complete { .. } => "complete".to_owned(),
                 crate::table::ResultExtent::Truncated { limit, .. } => {
                     format!("limited to {limit}")
                 }
-            })
-            .unwrap_or_else(|| "in progress".to_owned());
+            },
+        );
         if self.view.source_result_is_partial() {
             extent.push_str(", partial");
         }
@@ -358,14 +358,12 @@ impl App {
             self.view.fetched_source_row_count(),
             extent,
             self.view.column_count(),
-            self.view.cursor().row + 1,
-            self.view.cursor().column + 1,
+            crate::table::one_based(self.view.cursor().row),
+            crate::table::one_based(self.view.cursor().column),
             self.view.column_width_mode(),
             self.view.column_gap(),
             self.view
-                .mark()
-                .map(|position| format!("{},{}", position.row + 1, position.column + 1))
-                .unwrap_or_else(|| "none".to_owned()),
+                .mark().map_or_else(|| "none".to_owned(), |position| format!("{},{}", crate::table::one_based(position.row), crate::table::one_based(position.column))),
             object_mode
         )
     }

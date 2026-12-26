@@ -1,3 +1,4 @@
+#![cfg(test)]
 #![cfg(feature = "elasticsearch")]
 
 use assert_cmd::Command;

@@ -93,7 +93,7 @@ impl SourceAdapter for ElasticsearchAdapter {
                 identity,
                 Some(target.to_owned()),
                 None,
-                Some(catalog),
+                Some(&catalog),
                 options,
             )?;
             return Ok(OpenedSource::implicit(opened));
@@ -141,7 +141,7 @@ impl RelationOpener for ElasticsearchRelationOpener {
             self.identity.clone(),
             Some(name.to_owned()),
             None,
-            Some(catalog),
+            Some(&catalog),
             &self.options,
         )
     }
@@ -160,6 +160,10 @@ pub struct ElasticsearchTarget {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent mapping flags come from the field capabilities API and may coexist."
+)]
 pub struct ElasticsearchField {
     pub name: String,
     pub mapping_types: BTreeSet<String>,
@@ -350,11 +354,11 @@ fn discover_targets(
             .await
             .map_err(|error| identity.failure("resolve Elasticsearch targets", error))?;
         let value = response_json(response, "resolve Elasticsearch targets", &identity).await?;
-        parse_resolved_targets(&value)
+        Ok(parse_resolved_targets(&value))
     })
 }
 
-fn parse_resolved_targets(value: &Value) -> anyhow::Result<Vec<ElasticsearchTarget>> {
+fn parse_resolved_targets(value: &Value) -> Vec<ElasticsearchTarget> {
     let mut targets = Vec::new();
     for entry in value
         .get("indices")
@@ -413,7 +417,7 @@ fn parse_resolved_targets(value: &Value) -> anyhow::Result<Vec<ElasticsearchTarg
             .then_with(|| left.name.cmp(&right.name))
     });
     targets.dedup();
-    Ok(targets)
+    targets
 }
 
 fn fetch_field_catalog(
@@ -603,26 +607,25 @@ fn execute_opened_table(
     identity: ElasticsearchSourceIdentity,
     target: Option<String>,
     native_query: Option<String>,
-    field_catalog: Option<ElasticsearchFieldCatalog>,
+    field_catalog: Option<&ElasticsearchFieldCatalog>,
     options: &OpenOptions,
 ) -> anyhow::Result<OpenedTable> {
-    let limit = options.limit.unwrap_or_else(|| {
-        NonZeroUsize::new(DEFAULT_ELASTICSEARCH_SOURCE_LIMIT).expect("non-zero default")
-    });
-    let base = match native_query.as_deref() {
-        Some(query) => query.to_owned(),
-        None => {
-            let target = target
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("Elasticsearch target or query is required"))?;
-            format!("FROM {} METADATA _index, _id", render_from_target(target)?)
-        }
+    let limit = options
+        .limit
+        .or_else(|| NonZeroUsize::new(DEFAULT_ELASTICSEARCH_SOURCE_LIMIT))
+        .ok_or_else(|| anyhow::anyhow!("invalid default source limit"))?;
+    let base = if let Some(query) = native_query {
+        query
+    } else {
+        let target = target
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("Elasticsearch target or query is required"))?;
+        format!("FROM {} METADATA _index, _id", render_from_target(target)?)
     };
     let generation = SourceGeneration::new();
     let mut request = SourceQuery::new(generation, limit);
     request.native_query = Some(base);
     let source_fields: Arc<[SourceFieldMetadata]> = field_catalog
-        .as_ref()
         .map(source_field_metadata)
         .unwrap_or_default()
         .into();
@@ -733,7 +736,7 @@ async fn execute_esql_async(
     let generation = SourceGeneration::new();
     request.generation = generation;
     let relation_name = target.unwrap_or_else(|| "__tview_esql_query".to_owned());
-    let definition = definition_from_esql_columns(generation, &relation_name, &parsed.columns);
+    let definition = definition_from_esql_columns(generation, &relation_name, &parsed.columns)?;
     request.filters = resolve_esql_filters(&definition, &filters)?;
     request.order_by = resolve_esql_sort(&definition, &sorts)?;
     validate_source_query(&definition, &request)?;
@@ -752,7 +755,7 @@ async fn execute_esql_async(
         rows.push(Row::new(
             crate::table::RowId {
                 generation,
-                ordinal: ordinal as u64,
+                ordinal: crate::table::size_u64(ordinal),
             },
             values.into_iter().map(esql_cell).collect(),
         ));
@@ -782,16 +785,20 @@ async fn execute_esql_async(
 }
 
 fn esql_request_body(query: String, params: BTreeMap<String, Value>) -> Value {
-    let mut body = json!({ "query": query });
+    let mut body = serde_json::Map::new();
+    body.insert("query".to_owned(), Value::String(query));
     if !params.is_empty() {
-        body["params"] = Value::Array(
-            params
-                .into_iter()
-                .map(|(name, value)| json!({ name: value }))
-                .collect(),
+        body.insert(
+            "params".to_owned(),
+            Value::Array(
+                params
+                    .into_iter()
+                    .map(|(name, value)| json!({ name: value }))
+                    .collect(),
+            ),
         );
     }
-    body
+    Value::Object(body)
 }
 
 #[derive(Debug, Deserialize)]
@@ -816,35 +823,37 @@ fn definition_from_esql_columns(
     generation: SourceGeneration,
     relation: &str,
     columns: &[EsqlColumn],
-) -> TableDefinition {
-    TableDefinition {
+) -> anyhow::Result<TableDefinition> {
+    Ok(TableDefinition {
         generation,
         columns: columns
             .iter()
             .enumerate()
-            .map(|(ordinal, column)| ColumnDefinition {
-                id: ColumnId {
-                    generation,
-                    ordinal: ordinal as u32,
-                },
-                source_identity: ColumnSourceIdentity::RelationColumn {
-                    relation: relation.to_owned(),
-                    ordinal,
-                    name: column.name.clone(),
-                },
-                display_name: column.name.clone(),
-                source_declared_type: Some(column.field_type.clone()),
-                source_type: esql_logical_type(&column.field_type),
-                type_origin: TypeOrigin::Declared,
+            .map(|(ordinal, column)| {
+                Ok(ColumnDefinition {
+                    id: ColumnId {
+                        generation,
+                        ordinal: u32::try_from(ordinal)?,
+                    },
+                    source_identity: ColumnSourceIdentity::RelationColumn {
+                        relation: relation.to_owned(),
+                        ordinal,
+                        name: column.name.clone(),
+                    },
+                    display_name: column.name.clone(),
+                    source_declared_type: Some(column.field_type.clone()),
+                    source_type: esql_logical_type(&column.field_type),
+                    type_origin: TypeOrigin::Declared,
+                })
             })
-            .collect(),
+            .collect::<anyhow::Result<_>>()?,
         schema_state: SchemaState::Complete,
         relation: crate::table::RelationMetadata {
             name: relation.to_owned(),
             display_name: relation.to_owned(),
             header_visible: true,
         },
-    }
+    })
 }
 
 fn esql_logical_type(field_type: &str) -> LogicalType {
@@ -872,14 +881,12 @@ fn esql_cell(value: Value) -> CellValue {
                 CellValue::Integer(integer)
             } else if let Some(unsigned) = value.as_u64() {
                 i64::try_from(unsigned)
-                    .map(CellValue::Integer)
-                    .unwrap_or_else(|_| CellValue::Json(value.to_string()))
+                    .map_or_else(|_| CellValue::Json(value.to_string()), CellValue::Integer)
             } else {
                 value
                     .as_f64()
                     .filter(|value| value.is_finite())
-                    .map(CellValue::Float)
-                    .unwrap_or_else(|| CellValue::Json(value.to_string()))
+                    .map_or_else(|| CellValue::Json(value.to_string()), CellValue::Float)
             }
         }
         Value::String(value) => CellValue::Text(value),
@@ -946,17 +953,17 @@ fn compile_esql(
             artifact_params.push(NativeQueryParameter::Identifier(filter.column.clone()));
             match filter.operator {
                 SourceFilterOperator::IsNull => {
-                    logical.push_str(&format!("{identifier} IS NULL"));
+                    crate::append_format(&mut logical, format_args!("{identifier} IS NULL"));
                 }
                 SourceFilterOperator::IsNotNull => {
-                    logical.push_str(&format!("{identifier} IS NOT NULL"));
+                    crate::append_format(&mut logical, format_args!("{identifier} IS NOT NULL"));
                 }
                 operator => {
                     let operand = filter
                         .operand
                         .as_ref()
                         .ok_or_else(|| anyhow::anyhow!("source filter operand is missing"))?;
-                    let parameter = format!("v{}", params.len() + 1);
+                    let parameter = format!("v{}", crate::table::one_based(params.len()));
                     params.insert(parameter.clone(), esql_parameter_value(operand));
                     artifact_params.push(NativeQueryParameter::Value(operand.clone()));
                     let expression = match operator {
@@ -979,7 +986,7 @@ fn compile_esql(
                             format!("{identifier} LIKE CONCAT(?{parameter}, \"*\")")
                         }
                         SourceFilterOperator::IsNull | SourceFilterOperator::IsNotNull => {
-                            unreachable!("handled above")
+                            anyhow::bail!("unexpected null comparison with an operand")
                         }
                     };
                     logical.push_str(&expression);
@@ -1003,12 +1010,8 @@ fn compile_esql(
             });
         }
     }
-    logical.push_str(&format!("\n| LIMIT {}", limit.get()));
-    let execution = logical
-        .strip_suffix(&format!("LIMIT {}", limit.get()))
-        .expect("logical query ends in limit")
-        .to_owned()
-        + &format!("LIMIT {}", limit.get().saturating_add(1));
+    let execution = format!("{logical}\n| LIMIT {}", limit.get().saturating_add(1));
+    crate::append_format(&mut logical, format_args!("\n| LIMIT {}", limit.get()));
     Ok(CompiledEsql {
         execution,
         params,
@@ -1034,7 +1037,11 @@ fn esql_parameter_value(value: &SourceOperand) -> Value {
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    let mut hex = String::new();
+    for byte in bytes {
+        crate::append_format(&mut hex, format_args!("{byte:02x}"));
+    }
+    hex
 }
 
 pub(crate) fn validate_from_target(target: &str) -> anyhow::Result<()> {
@@ -1209,7 +1216,7 @@ impl TableStore for ElasticsearchTableStore {
                 let name = self
                     .definition
                     .columns
-                    .get(column.ordinal as usize)
+                    .get(column.index())
                     .ok_or_else(|| anyhow::anyhow!("ES|QL filter column is unavailable"))?
                     .display_name
                     .clone();
@@ -1227,7 +1234,7 @@ impl TableStore for ElasticsearchTableStore {
                 let name = self
                     .definition
                     .columns
-                    .get(sort.column.ordinal as usize)
+                    .get(sort.column.index())
                     .ok_or_else(|| anyhow::anyhow!("ES|QL sort column is unavailable"))?
                     .display_name
                     .clone();
@@ -1253,7 +1260,7 @@ impl TableStore for ElasticsearchTableStore {
             )
             .await?;
             let definition = result.definition;
-            let store = Box::new(ElasticsearchTableStore {
+            let store: Box<dyn TableStore> = Box::new(ElasticsearchTableStore {
                 inner: result.table,
                 definition: definition.clone(),
                 client: replacement_client,
@@ -1266,7 +1273,7 @@ impl TableStore for ElasticsearchTableStore {
                 warnings: result.warnings,
                 provenance: result.provenance,
                 identities: result.identities,
-            }) as Box<dyn TableStore>;
+            });
             Ok(crate::table::SourceResult::from_store(definition, store))
         })))
     }
@@ -1560,7 +1567,7 @@ mod tests {
             ]
         });
         assert_eq!(
-            parse_resolved_targets(&value).unwrap(),
+            parse_resolved_targets(&value),
             vec![
                 ElasticsearchTarget {
                     name: "logs-a".to_owned(),

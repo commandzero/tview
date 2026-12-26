@@ -132,6 +132,7 @@ impl KeyInterpreter {
     }
 }
 
+#[must_use]
 pub fn lookup_char(ch: char) -> Option<Command> {
     Some(match ch {
         'q' | 'Q' => Command::Quit,
@@ -207,6 +208,7 @@ fn is_sequence_prefix(sequence: &str) -> bool {
     matches!(sequence, "c" | "ch" | "cH" | "cs")
 }
 
+#[must_use]
 pub fn lookup_key_event(event: KeyEvent) -> Option<Command> {
     if event.modifiers == KeyModifiers::CONTROL {
         return match event.code {
@@ -236,6 +238,11 @@ pub fn lookup_key_event(event: KeyEvent) -> Option<Command> {
     }
 }
 
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The ordered help entries are a single data table. Splitting the list obscures display order."
+)]
 pub fn default_key_bindings() -> Vec<KeyBinding> {
     let mut bindings = vec![
         KeyBinding {

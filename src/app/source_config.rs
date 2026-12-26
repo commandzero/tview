@@ -39,17 +39,14 @@ impl App {
         let Some(modal) = &self.source_modal else {
             return "Source configuration is unavailable".to_owned();
         };
-        let relation = self
-            .view
-            .table_definition()
-            .map(|definition| definition.relation.display_name.as_str())
-            .unwrap_or("source");
+        let relation = self.view.table_definition().map_or("source", |definition| {
+            definition.relation.display_name.as_str()
+        });
         let column = self
             .view
             .table_definition()
             .and_then(|definition| definition.columns.get(modal.column))
-            .map(|column| column.display_name.as_str())
-            .unwrap_or("none");
+            .map_or("none", |column| column.display_name.as_str());
         let extent = source_extent_label(
             self.view.source_result_extent(),
             self.view.source_query_is_pending(),
@@ -125,9 +122,9 @@ impl App {
             "\n\nLocal transformations not represented by the native query:\n{}",
             self.view.view_transform_summary()
         );
-        self.view
-            .source_query_provenance()
-            .map(|provenance| {
+        self.view.source_query_provenance().map_or_else(
+            || format!("This source has no native query artifact.{view_note}"),
+            |provenance| {
                 format!(
                     "Parameterized {}:\n{}\n\nParameters: {:?}\n\nCopyable {}:\n{}{}",
                     provenance.language,
@@ -137,8 +134,8 @@ impl App {
                     provenance.copyable,
                     view_note
                 )
-            })
-            .unwrap_or_else(|| format!("This source has no native query artifact.{}", view_note))
+            },
+        )
     }
 
     pub(super) fn handle_source_config_key(&mut self, event: KeyEvent) {
@@ -223,7 +220,7 @@ impl App {
                     .table_definition()
                     .map(|definition| definition.columns.len().saturating_sub(1))
                     .unwrap_or_default();
-                modal.column = (modal.column + 1).min(last);
+                modal.column = modal.column.saturating_add(1).min(last);
             }
             KeyCode::Char('f') => {
                 modal.editing_filter = true;
@@ -370,9 +367,9 @@ impl SourceConfigModal {
         let next = if self.draft.limit == NonZeroUsize::MAX {
             1_000
         } else {
-            self.draft.limit.get().saturating_add_signed(delta).max(1)
+            self.draft.limit.get().saturating_add_signed(delta)
         };
-        self.draft.limit = NonZeroUsize::new(next).expect("positive source limit");
+        self.draft.limit = NonZeroUsize::new(next).unwrap_or(NonZeroUsize::MIN);
     }
 }
 

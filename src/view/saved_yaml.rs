@@ -12,9 +12,12 @@ impl TableView {
         locale: Option<&str>,
     ) -> String {
         let mut yaml = String::new();
-        yaml.push_str(&format!("name: {}\n", yaml_scalar(name)));
+        crate::append_format(&mut yaml, format_args!("name: {}\n", yaml_scalar(name)));
         yaml.push_str("filenames:\n");
-        yaml.push_str(&format!("  - {}\n", yaml_scalar(input_filename)));
+        crate::append_format(
+            &mut yaml,
+            format_args!("  - {}\n", yaml_scalar(input_filename)),
+        );
 
         let mut source_yaml = String::new();
         self.write_source_yaml(&mut source_yaml);
@@ -34,25 +37,31 @@ impl TableView {
             self.write_source_options(source_yaml, options);
         }
         if let Some(object_mode) = self.object_mode {
-            source_yaml.push_str(&format!("object_mode: {}\n", object_mode.resolved));
+            crate::append_format(
+                source_yaml,
+                format_args!("object_mode: {}\n", object_mode.resolved),
+            );
         }
     }
 
     fn write_source_options(&self, source_yaml: &mut String, options: &crate::ingest::OpenOptions) {
         self.write_source_format(source_yaml, options.format);
         if let Some(json_path) = &options.json_path {
-            source_yaml.push_str(&format!("json_path: {}\n", yaml_scalar(json_path.as_str())));
+            crate::append_format(
+                source_yaml,
+                format_args!("json_path: {}\n", yaml_scalar(json_path.as_str())),
+            );
         }
         if options.schema_scan == crate::ingest::SchemaScan::Full {
             source_yaml.push_str("schema_scan: full\n");
         }
         if let Some(query) = &options.native_query {
-            source_yaml.push_str(&format!("query: {}\n", yaml_scalar(query)));
+            crate::append_format(source_yaml, format_args!("query: {}\n", yaml_scalar(query)));
         } else if let Some(table) = &options.table {
-            source_yaml.push_str(&format!("table: {}\n", yaml_scalar(table)));
+            crate::append_format(source_yaml, format_args!("table: {}\n", yaml_scalar(table)));
         }
         if let Some(limit) = options.limit {
-            source_yaml.push_str(&format!("limit: {}\n", limit));
+            crate::append_format(source_yaml, format_args!("limit: {limit}\n"));
         }
         write_source_filters(source_yaml, &options.source_filters);
         write_source_sorts(source_yaml, &options.source_sort);
@@ -60,24 +69,30 @@ impl TableView {
 
     fn write_source_format(&self, source_yaml: &mut String, format: crate::ingest::InputFormat) {
         if format != crate::ingest::InputFormat::Auto {
-            source_yaml.push_str(&format!("format: {}\n", format));
+            crate::append_format(source_yaml, format_args!("format: {format}\n"));
         } else if let Some(provenance) = &self.source_query_provenance {
-            source_yaml.push_str(&format!(
-                "format: {}\n",
-                match provenance.language {
-                    crate::table::NativeQueryLanguage::Sql => "sqlite",
-                    crate::table::NativeQueryLanguage::Esql => "elasticsearch",
-                }
-            ));
+            crate::append_format(
+                source_yaml,
+                format_args!(
+                    "format: {}\n",
+                    match provenance.language {
+                        crate::table::NativeQueryLanguage::Sql => "sqlite",
+                        crate::table::NativeQueryLanguage::Esql => "elasticsearch",
+                    }
+                ),
+            );
         }
     }
 
     fn write_view_options(&self, view_yaml: &mut String, locale: Option<&str>) {
         if let Some(locale) = locale {
-            view_yaml.push_str(&format!("locale: {}\n", yaml_scalar(locale)));
+            crate::append_format(view_yaml, format_args!("locale: {}\n", yaml_scalar(locale)));
         }
         if let Some(nulls) = self.view_nulls {
-            view_yaml.push_str(&format!("nulls: {}\n", null_placement_name(nulls)));
+            crate::append_format(
+                view_yaml,
+                format_args!("nulls: {}\n", null_placement_name(nulls)),
+            );
         }
     }
 
@@ -120,10 +135,16 @@ impl TableView {
             .get(source_column)
             .and_then(Option::as_ref)
         {
-            block.push_str(&format!("    label: {}\n", yaml_scalar(label)));
+            crate::append_format(
+                &mut block,
+                format_args!("    label: {}\n", yaml_scalar(label)),
+            );
         }
         if let Some(nulls) = self.column_nulls.get(source_column).copied().flatten() {
-            block.push_str(&format!("    nulls: {}\n", null_placement_name(nulls)));
+            crate::append_format(
+                &mut block,
+                format_args!("    nulls: {}\n", null_placement_name(nulls)),
+            );
         }
         self.write_column_metadata(&mut block, source_column);
         if self.column_width_modified.contains(&source_column) {
@@ -133,7 +154,7 @@ impl TableView {
                 .copied()
                 .unwrap_or(1)
                 .max(1);
-            block.push_str(&format!("    width: {width}\n"));
+            crate::append_format(&mut block, format_args!("    width: {width}\n"));
         }
         if self.hidden_columns.contains(&source_column) {
             block.push_str("    visible: false\n");
@@ -144,7 +165,10 @@ impl TableView {
             .copied()
             .flatten()
         {
-            block.push_str(&format!("    align: {}\n", alignment_name(alignment)));
+            crate::append_format(
+                &mut block,
+                format_args!("    align: {}\n", alignment_name(alignment)),
+            );
         }
         self.write_column_colors(&mut block, source_column);
         block
@@ -158,19 +182,28 @@ impl TableView {
                 .copied()
                 .unwrap_or_default();
             if metadata.column_type != ColumnTypeMetadata::Text {
-                block.push_str(&format!(
-                    "    type: {}\n",
-                    column_type_metadata_name(metadata.column_type)
-                ));
+                crate::append_format(
+                    block,
+                    format_args!(
+                        "    type: {}\n",
+                        column_type_metadata_name(metadata.column_type)
+                    ),
+                );
             }
             if metadata.format != DisplayFormatMetadata::Plain {
-                block.push_str(&format!(
-                    "    format: {}\n",
-                    display_format_metadata_name(metadata.format)
-                ));
+                crate::append_format(
+                    block,
+                    format_args!(
+                        "    format: {}\n",
+                        display_format_metadata_name(metadata.format)
+                    ),
+                );
             }
             if let Some(mask) = metadata.mask {
-                block.push_str(&format!("    mask: {}\n", yaml_scalar(&mask.to_mask())));
+                crate::append_format(
+                    block,
+                    format_args!("    mask: {}\n", yaml_scalar(&mask.to_mask())),
+                );
             }
         }
     }
@@ -193,18 +226,27 @@ impl TableView {
         if !self.sort_keys.is_empty() {
             view_yaml.push_str("sort:\n");
             for key in &self.sort_keys {
-                view_yaml.push_str(&format!(
-                    "  - column: {}\n",
-                    yaml_scalar(&self.source_column_name(key.column))
-                ));
-                view_yaml.push_str(&format!(
-                    "    direction: {}\n",
-                    match key.direction {
-                        SortDirection::Ascending => "asc",
-                        SortDirection::Descending => "desc",
-                    }
-                ));
-                view_yaml.push_str(&format!("    kind: {}\n", sort_mode_name(key.mode)));
+                crate::append_format(
+                    view_yaml,
+                    format_args!(
+                        "  - column: {}\n",
+                        yaml_scalar(&self.source_column_name(key.column))
+                    ),
+                );
+                crate::append_format(
+                    view_yaml,
+                    format_args!(
+                        "    direction: {}\n",
+                        match key.direction {
+                            SortDirection::Ascending => "asc",
+                            SortDirection::Descending => "desc",
+                        }
+                    ),
+                );
+                crate::append_format(
+                    view_yaml,
+                    format_args!("    kind: {}\n", sort_mode_name(key.mode)),
+                );
             }
         }
     }
@@ -213,19 +255,31 @@ impl TableView {
         if !self.filters.is_empty() {
             view_yaml.push_str("filters:\n");
             for filter in &self.filters {
-                view_yaml.push_str(&format!(
-                    "  - column: {}\n",
-                    yaml_scalar(&self.source_column_name(filter.column))
-                ));
-                view_yaml.push_str(&format!(
-                    "    action: {}\n",
-                    match filter.mode {
-                        FilterMode::In => "in",
-                        FilterMode::Out => "out",
-                    }
-                ));
-                view_yaml.push_str(&format!("    kind: {}\n", filter_kind_name(filter.kind)));
-                view_yaml.push_str(&format!("    condition: {}\n", yaml_scalar(&filter.input)));
+                crate::append_format(
+                    view_yaml,
+                    format_args!(
+                        "  - column: {}\n",
+                        yaml_scalar(&self.source_column_name(filter.column))
+                    ),
+                );
+                crate::append_format(
+                    view_yaml,
+                    format_args!(
+                        "    action: {}\n",
+                        match filter.mode {
+                            FilterMode::In => "in",
+                            FilterMode::Out => "out",
+                        }
+                    ),
+                );
+                crate::append_format(
+                    view_yaml,
+                    format_args!("    kind: {}\n", filter_kind_name(filter.kind)),
+                );
+                crate::append_format(
+                    view_yaml,
+                    format_args!("    condition: {}\n", yaml_scalar(&filter.input)),
+                );
             }
         }
     }
@@ -247,9 +301,9 @@ fn alignment_name(alignment: ColumnAlignment) -> &'static str {
 
 fn write_mapping(yaml: &mut String, key: &str, contents: &str) {
     if contents.is_empty() {
-        yaml.push_str(&format!("{key}: {{}}\n"));
+        crate::append_format(yaml, format_args!("{key}: {{}}\n"));
     } else {
-        yaml.push_str(&format!("{key}:\n"));
+        crate::append_format(yaml, format_args!("{key}:\n"));
         push_indented_yaml(yaml, contents, 2);
     }
 }
@@ -258,13 +312,22 @@ fn write_source_filters(source_yaml: &mut String, filters: &[crate::ingest::Sour
     if !filters.is_empty() {
         source_yaml.push_str("filters:\n");
         for filter in filters {
-            source_yaml.push_str(&format!("  - column: {}\n", yaml_scalar(&filter.column)));
-            source_yaml.push_str(&format!(
-                "    operator: {}\n",
-                source_filter_operator_name(filter.operator)
-            ));
+            crate::append_format(
+                source_yaml,
+                format_args!("  - column: {}\n", yaml_scalar(&filter.column)),
+            );
+            crate::append_format(
+                source_yaml,
+                format_args!(
+                    "    operator: {}\n",
+                    source_filter_operator_name(filter.operator)
+                ),
+            );
             if let Some(value) = &filter.operand {
-                source_yaml.push_str(&format!("    value: {}\n", source_operand_yaml(value)));
+                crate::append_format(
+                    source_yaml,
+                    format_args!("    value: {}\n", source_operand_yaml(value)),
+                );
             }
         }
     }
@@ -274,14 +337,20 @@ fn write_source_sorts(source_yaml: &mut String, sorts: &[crate::ingest::SourceSo
     if !sorts.is_empty() {
         source_yaml.push_str("sort:\n");
         for sort in sorts {
-            source_yaml.push_str(&format!("  - column: {}\n", yaml_scalar(&sort.column)));
-            source_yaml.push_str(&format!(
-                "    direction: {}\n",
-                match sort.direction {
-                    crate::table::SortDirection::Ascending => "asc",
-                    crate::table::SortDirection::Descending => "desc",
-                }
-            ));
+            crate::append_format(
+                source_yaml,
+                format_args!("  - column: {}\n", yaml_scalar(&sort.column)),
+            );
+            crate::append_format(
+                source_yaml,
+                format_args!(
+                    "    direction: {}\n",
+                    match sort.direction {
+                        crate::table::SortDirection::Ascending => "asc",
+                        crate::table::SortDirection::Descending => "desc",
+                    }
+                ),
+            );
         }
     }
 }
@@ -335,21 +404,27 @@ fn push_color_rule_yaml(block: &mut String, rule: &ConditionalColorRule) {
         ConditionalColorRule::Match { entries } => {
             block.push_str("      - match:\n");
             for entry in entries {
-                block.push_str(&format!(
-                    "          {}: {}\n",
-                    conditional_value_yaml(&entry.value),
-                    yaml_scalar(&entry.color)
-                ));
+                crate::append_format(
+                    block,
+                    format_args!(
+                        "          {}: {}\n",
+                        conditional_value_yaml(&entry.value),
+                        yaml_scalar(&entry.color)
+                    ),
+                );
             }
         }
         ConditionalColorRule::Range { entries } => {
             block.push_str("      - range:\n");
             for entry in entries {
-                block.push_str(&format!(
-                    "          {}: {}\n",
-                    yaml_scalar(&range_entry_expression(entry)),
-                    yaml_scalar(&entry.color)
-                ));
+                crate::append_format(
+                    block,
+                    format_args!(
+                        "          {}: {}\n",
+                        yaml_scalar(&range_entry_expression(entry)),
+                        yaml_scalar(&entry.color)
+                    ),
+                );
             }
         }
         ConditionalColorRule::FixedGradient { stops } => {
@@ -357,20 +432,26 @@ fn push_color_rule_yaml(block: &mut String, rule: &ConditionalColorRule) {
             block.push_str("          mode: fixed\n");
             block.push_str("          stops:\n");
             for stop in stops {
-                block.push_str(&format!(
-                    "            {}: {}\n",
-                    yaml_scalar(&stop.value.to_string()),
-                    yaml_scalar(&stop.color)
-                ));
+                crate::append_format(
+                    block,
+                    format_args!(
+                        "            {}: {}\n",
+                        yaml_scalar(&stop.value.to_string()),
+                        yaml_scalar(&stop.color)
+                    ),
+                );
             }
         }
         ConditionalColorRule::AutoGradient { colors, steps } => {
             block.push_str("      - gradient:\n");
             block.push_str("          mode: auto\n");
-            block.push_str(&format!("          steps: {steps}\n"));
+            crate::append_format(block, format_args!("          steps: {steps}\n"));
             block.push_str("          colors:\n");
             for color in colors {
-                block.push_str(&format!("            - {}\n", yaml_scalar(color)));
+                crate::append_format(
+                    block,
+                    format_args!("            - {}\n", yaml_scalar(color)),
+                );
             }
         }
         ConditionalColorRule::Identifiers { colors } => {
@@ -382,7 +463,10 @@ fn push_color_rule_yaml(block: &mut String, rule: &ConditionalColorRule) {
                 crate::theme::IdentifierColors::Colors(colors) => {
                     block.push_str("          colors:\n");
                     for color in colors {
-                        block.push_str(&format!("            - {}\n", yaml_scalar(color)));
+                        crate::append_format(
+                            block,
+                            format_args!("            - {}\n", yaml_scalar(color)),
+                        );
                     }
                 }
             }
@@ -477,7 +561,9 @@ fn yaml_quoted_scalar(value: &str) -> String {
             '\n' => quoted.push_str("\\n"),
             '\r' => quoted.push_str("\\r"),
             '\t' => quoted.push_str("\\t"),
-            ch if ch.is_control() => quoted.push_str(&format!("\\x{:02X}", ch as u32)),
+            ch if ch.is_control() => {
+                crate::append_format(&mut quoted, format_args!("\\x{:02X}", u32::from(ch)));
+            }
             ch => quoted.push(ch),
         }
     }

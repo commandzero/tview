@@ -128,7 +128,7 @@ fn opened_with_script(
             Row::new(
                 RowId {
                     generation,
-                    ordinal: ordinal as u64,
+                    ordinal: crate::table::size_u64(ordinal),
                 },
                 vec![CellValue::Text((*value).to_owned())],
             )
@@ -350,40 +350,48 @@ fn latest_candidate_failures_survive_status_consumption_until_a_new_revision_act
             yaml
         );
 
-        let mut succeeding_query = view
-            .active_source_query()
-            .expect("prior query retained")
-            .clone();
-        succeeding_query.limit = NonZeroUsize::new(5).expect("nonzero");
-        assert!(view.request_source_query(succeeding_query, false));
-        view.await_latest_source_query()
-            .expect("newer candidate activates");
-        assert_ne!(view.source_generation(), generation);
-        let expected = if matches!(failure, Failure::Reconstruction) {
-            vec![vec!["before".to_owned()]]
-        } else {
-            vec![vec!["before".to_owned()], vec!["changed".to_owned()]]
-        };
-        assert_eq!(
-            view.visible_rows_vec(),
-            expected,
-            "successful activation publishes new rows and retained local filters"
-        );
-        assert_eq!(
-            view.active_source_query()
-                .expect("committed query")
-                .limit
-                .get(),
-            5
-        );
-        #[cfg(feature = "saved-views")]
-        {
-            let committed = view.to_saved_view_yaml("controlled", "fixture.csv", None);
-            assert!(committed.contains("limit: 5"), "{committed}");
-            assert!(!committed.contains("limit: 3"));
-        }
-        assert!(view.await_latest_source_query().is_ok());
+        assert_new_revision_activates(&mut view, failure, generation);
     }
+}
+
+fn assert_new_revision_activates(
+    view: &mut TableView,
+    failure: Failure,
+    generation: Option<SourceGeneration>,
+) {
+    let mut succeeding_query = view
+        .active_source_query()
+        .expect("prior query retained")
+        .clone();
+    succeeding_query.limit = NonZeroUsize::new(5).expect("nonzero");
+    assert!(view.request_source_query(succeeding_query, false));
+    view.await_latest_source_query()
+        .expect("newer candidate activates");
+    assert_ne!(view.source_generation(), generation);
+    let expected = if matches!(failure, Failure::Reconstruction) {
+        vec![vec!["before".to_owned()]]
+    } else {
+        vec![vec!["before".to_owned()], vec!["changed".to_owned()]]
+    };
+    assert_eq!(
+        view.visible_rows_vec(),
+        expected,
+        "successful activation publishes new rows and retained local filters"
+    );
+    assert_eq!(
+        view.active_source_query()
+            .expect("committed query")
+            .limit
+            .get(),
+        5
+    );
+    #[cfg(feature = "saved-views")]
+    {
+        let committed = view.to_saved_view_yaml("controlled", "fixture.csv", None);
+        assert!(committed.contains("limit: 5"), "{committed}");
+        assert!(!committed.contains("limit: 3"));
+    }
+    assert!(view.await_latest_source_query().is_ok());
 }
 
 #[test]
